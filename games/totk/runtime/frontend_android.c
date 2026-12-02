@@ -1381,6 +1381,8 @@ static const char *const settings_keys[] = {
     /* Accept existing Thor settings.env files; the menu now relies on the runtime default. */
     "TOTK_UNCAPPED_DISPLAY_LOCK",
     "TOTK_FRAME_RATE_HINT", "TOTK_FRAME_RATE_HINT_HZ",
+    /* Experimental Thor multi-output controls; native hardware and timing admission still applies. */
+    "TOTK_FRAMEGEN_ENGINE", "TOTK_FG_ADAPTIVE_SLOTS", "TOTK_FG_OUTPUT_HZ", "TOTK_FG_REAL_CAP_HZ",
     "TOTK_DATA_DIR",
 };
 static int settings_key(const char *name) {

@@ -1,5 +1,21 @@
 <p align="center"><img src="docs/images/icon.png" width="128" alt="TotK Native icon"></p>
 
+# TotK FG Lab — experimental AYN Thor fork
+
+This fork adds selectable **1× / Off, original 2×, Thor 2× / 3× / 4×, and Adaptive
+Thor with any integer output target from 30 to 120 fps**. The new modes use the
+existing Qualcomm generator with bounded output and real-frame pacing policies.
+
+Read [the feature and installation guide](docs/thor-frame-generation.md) and
+[reproducible build instructions](docs/fg-lab-build.md). Lab APKs use the separate
+package `com.aure.totk.test` and the label **TotK FG Lab** so the original app can
+remain installed. The new modes are experimental; host tests and an APK build do
+not prove sustained 120 FPS or visual quality on a Thor.
+
+Upstream: [AurelioB/totk-android](https://github.com/AurelioB/totk-android).
+The upstream documentation below describes the original application and its
+existing qualification results, not device acceptance of this fork's new modes.
+
 # TotK Native for Android
 
 [![Support me on Ko-fi](https://img.shields.io/badge/Support_me_on_Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/J3J518XVKR)

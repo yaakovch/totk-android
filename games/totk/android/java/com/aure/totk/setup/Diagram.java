@@ -32,7 +32,7 @@ final class Diagram extends View {
             case "frame_rate": case "frame_gen": return 150;
             case "latency": case "audio_latency": case "aa": return 200;
             case "game_language": return 170;
-            case "gpu_feed": case "rumble": case "motion": return 0;   // text and facts only
+            case "gpu_feed": case "rumble": case "motion": case "frame_gen_target": return 0;   // text and facts only
             default: return 300;
         }
     }
@@ -41,7 +41,14 @@ final class Diagram extends View {
         invalidate();
         return this;
     }
-    private String value(String name) { return settings == null ? "" : settings.get(name); }
+    private String value(String name) {
+        if (settings == null) return "";
+        if (settings.qcomFrameGeneration()) {
+            if (name.equals("native_hud")) return "on";
+            if (name.equals("console_mode")) return "handheld";
+        }
+        return settings.get(name);
+    }
     private float s(float v) { return Theme.f(v); }
 
     @Override protected void onDraw(Canvas c) {
@@ -55,7 +62,13 @@ final class Diagram extends View {
         }
         switch (key) {
             case "frame_rate": frames(c, w, h, value("frame_rate").equals("unlimited") ? 8 : value("frame_rate").equals("60") ? 6 : 3, false); break;
-            case "frame_gen": frames(c, w, h, 3, value("frame_gen").equals("on")); break;
+            case "frame_gen":
+                if (settings.adaptiveFrameGeneration()) {
+                    label(c, "Real frames + predictions", w / 2, h / 2, 22, Theme.TEXT, Paint.Align.CENTER);
+                    label(c, "Target " + settings.generatedOutputHz() + " fps", w / 2, h * .78f, 18, Theme.TEXT2, Paint.Align.CENTER);
+                } else frames(c, w, h, value("frame_gen").equals("qcom4x") ? 5 : value("frame_gen").equals("qcom3x") ? 4 : 3,
+                        settings.frameGenerationEnabled());
+                break;
             case "render_res": resolution(c, w, h); break;
             case "latency": queue(c, w, h); break;
             case "upscaler": split(c, w, h, true); break;
@@ -164,7 +177,7 @@ final class Diagram extends View {
         float gap = s(14), fw = (w - gap * (count - 1)) / count, travel = 56f / Math.max(1, count - 1);
         for (int i = 0; i < count; i++) {
             box.set(i * (fw + gap), 0, i * (fw + gap) + fw, h);
-            boolean gen = generated && i == 1;
+            boolean gen = generated && i > 0 && i < count - 1;
             c.save();
             Path clip = new Path(); clip.addRoundRect(box, s(10), s(10), Path.Direction.CW); c.clipPath(clip);
             mini(c, box, 52 + i * travel);

@@ -1,6 +1,7 @@
 #include "fps_adaptive_runtime.h"
 #ifdef GPU_VK
 #include "../android/gfx/fps_auto_scene.h"
+#include "../android/gfx/framegen_output.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -13,6 +14,7 @@
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static int selected;
+static unsigned output_hz,real_cap_hz=60,max_children=4;
 /* TOTK_FG_ADAPTIVE_PIPE_SETTLE=1 (exact; default off): a pipeline-creation burst
  * holds adaptive generation for FPS_AUTO_PIPE_WINDOW_NS (1 s, re-extended by
  * each further creation in the burst window) instead of the 10 s settle that
@@ -184,12 +186,25 @@ static void configure(void) {
     else if (nonzero("TOTK_ACQUIRE_SLACK") || nonzero("TOTK_ACQUIRE_CLOCK") ||
              differs("TOTK_PACE", "0") || nonzero("TOTK_MFX"))
         reason = "requires ACQUIRE_SLACK=0 ACQUIRE_CLOCK=0 PACE=0 MFX=0";
+    const char *target_option=getenv("TOTK_FG_OUTPUT_HZ");
+    const char *cap_option=getenv("TOTK_FG_REAL_CAP_HZ");
+    int target=fg_output_parse_target(target_option),cap=fg_output_parse_real_cap(cap_option);
+    if (target<0) reason="TOTK_FG_OUTPUT_HZ must be an integer30..120";
+    else if (cap<0) reason="TOTK_FG_REAL_CAP_HZ must be30 or60";
+    else if ((target_option || cap_option) && !exact("TOTK_FG_ADAPTIVE_SLOTS","0"))
+        reason="experimental multi-output requires TOTK_FG_ADAPTIVE_SLOTS=0; prepared scheduler remains unchanged";
     if (reason) {
         fprintf(stderr, "[adaptive] refused: %s; existing native policy retained\n", reason);
         return;
     }
+    output_hz=(unsigned)target;
+    real_cap_hz=fg_output_real_cap((unsigned)cap,output_hz);
+    max_children=fg_output_max_children((unsigned)cap,output_hz);
     selected = 1;
     fprintf(stderr, "[adaptive] enabled: physical-refresh pacing, strict <=60 real-frame release cap; phase from consumed post-selector simulation seconds at guest present, never render completion; native real UI; scene readiness and two-source warmup required; fade/LOD safety provisional pending device logs\n");
+    if (target_option || cap_option)
+        fprintf(stderr,"[framegen-output] experimental legacy multi-output requested=%uHz real-ceiling=%uHz max-children=%u; physical60/120 clock remains authoritative, arbitrary targets use mixed physical intervals; no sustained scanout guarantee\n",
+            output_hz,real_cap_hz,max_children);
     const char *settle = getenv("TOTK_FG_ADAPTIVE_PIPE_SETTLE");
     if (settle && !strcmp(settle, "1")) {
         pipe_settle_ns = FPS_AUTO_PIPE_WINDOW_NS;
@@ -204,6 +219,15 @@ static void configure(void) {
     }
 }
 int runtime_fps_adaptive_selected(void) { pthread_once(&once, configure); return selected; }
+unsigned runtime_fps_adaptive_output_hz(void) {
+    return runtime_fps_adaptive_selected() ? output_hz : 0;
+}
+unsigned runtime_fps_adaptive_real_cap_hz(void) {
+    return runtime_fps_adaptive_selected() ? real_cap_hz : 60;
+}
+unsigned runtime_fps_adaptive_max_children(void) {
+    return runtime_fps_adaptive_selected() ? max_children : 4;
+}
 static void reset_locked(void) {
     if (++state.epoch == 0) state.epoch = 1;
     state.sim_ns = state.last_step_ns = 0;
@@ -227,8 +251,7 @@ void runtime_fps_adaptive_reset(void) {
     scene_trace_flush(&tb);
 }
 static int refresh_clock(uint64_t refresh) {
-    return refresh >= 16000000 && refresh <= 17300000 ? 60 :
-           refresh >= 8000000 && refresh <= 8650000 ? 120 : 0;
+    return (int)fg_output_clock_hz(refresh);
 }
 unsigned runtime_fps_adaptive_acquire(uint64_t now, uint64_t refresh, unsigned guest) {
     if (!runtime_fps_adaptive_selected()) return guest;
@@ -245,6 +268,9 @@ unsigned runtime_fps_adaptive_acquire(uint64_t now, uint64_t refresh, unsigned g
             scene_trace_epoch(&tb, clock != state.clock ? "acquire-clock" : "acquire-order", now,
                 prev, valid, " refresh_ns=%llu guest=%u new_clock=%d last_acquire_ns=%llu",
                 (unsigned long long)refresh, guest, clock, (unsigned long long)state.last_acquire_ns);
+        if (clock!=state.clock && output_hz)
+            fprintf(stderr,"[framegen-output] requested=%uHz physical=%dHz effective-output=%uHz real-ceiling=%uHz; generated attempts may be refused, physical0 means real-only\n",
+                output_hz,clock,fg_output_effective_hz(output_hz,clock?refresh:0),real_cap_hz);
     }
     state.clock = clock;
     state.last_acquire_ns = now;
@@ -252,7 +278,7 @@ unsigned runtime_fps_adaptive_acquire(uint64_t now, uint64_t refresh, unsigned g
     scene_trace_flush(&tb);
     /* v143 fade/LOD integer increments truncate above ~63.5 real fps. Until
      * those guest sites are patched,120Hz scanout must retain real<=60Hz. */
-    return clock ? (clock==120 ? 2u : 1u) : guest;
+    return clock ? ((unsigned)clock+real_cap_hz-1)/real_cap_hz : guest;
 }
 void runtime_fps_adaptive_step(uint64_t now, float seconds) {
     if (!runtime_fps_adaptive_selected()) return;

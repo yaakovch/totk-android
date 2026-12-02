@@ -31,10 +31,17 @@ final class Settings {
     }
 
     static final String[] LANGUAGES = {"auto", "en-US", "ja", "de", "fr", "es", "it", "nl", "ru", "ko", "zh-Hans", "zh-Hant", "pt-BR"};
+    private static String[] outputRates() {
+        String[] rates = new String[91];
+        for (int i = 0; i < rates.length; i++) rates[i] = String.valueOf(30 + i);
+        return rates;
+    }
     /** Every option in menu order; the fallback is the shipping default (an absent settings.env behaves the same). */
     static final Option[] OPTIONS = {
         new Option("frame_rate", PERFORMANCE, "30", "30", "40", "60", "unlimited"),
-        new Option("frame_gen", PERFORMANCE, "off", "off", "on"),
+        // Keep "on" for old preferences and the unchanged Smooth preset.
+        new Option("frame_gen", PERFORMANCE, "off", "off", "on", "qcom2x", "qcom3x", "qcom4x", "adaptive"),
+        new Option("frame_gen_target", PERFORMANCE, "120", outputRates()),
         new Option("render_res", PERFORMANCE, "game", "game", "1280x720", "1152x648", "960x540"),
         new Option("latency", PERFORMANCE, "balanced", "responsive", "balanced", "smoothest"),
         new Option("gpu_feed", PERFORMANCE, "off", "off", "on"),
@@ -69,6 +76,14 @@ final class Settings {
         "TOTK_FPS60=0", "TOTK_FRAMEGEN=locked", "TOTK_REALTIME=1", "TOTK_FRAME_LAG=0", "TOTK_FPS_AUTO=0", "DM_PRESENT_HZ=60",
         "DM_PRESENT_INTERVAL=game", "TOTK_PRESENT_SLOTS=1", "TOTK_VK_PRESENT=ahb", "TOTK_ACQUIRE_SLACK=0", "TOTK_ACQUIRE_CLOCK=0",
         "TOTK_PACE=0", "TOTK_ASYNC_REPLAY=0"};
+    /** Experimental Thor-only multi-output path. Native capability, clock, scene, GPU budget and
+     * deadline checks remain authoritative; selecting a target is never a promise of delivered FPS. */
+    private static final String[] QCOM_FRAMEGEN_BLOCK = {
+        "TOTK_FPS60=1", "TOTK_FRAMEGEN=adaptive", "TOTK_FRAMEGEN_ENGINE=qcom", "TOTK_REALTIME=1",
+        "TOTK_FRAME_LAG=0", "TOTK_FPS_AUTO=0", "TOTK_UNCAPPED=0", "DM_PRESENT_HZ=120",
+        "DM_PRESENT_INTERVAL=game", "TOTK_PRESENT_SLOTS=1", "TOTK_VK_PRESENT=ahb", "TOTK_ACQUIRE_SLACK=0",
+        "TOTK_ACQUIRE_CLOCK=0", "TOTK_PACE=0", "TOTK_ASYNC_REPLAY=0", "TOTK_FG_ADAPTIVE_SLOTS=0",
+        "TOTK_FRAME_RATE_HINT=1", "TOTK_FRAME_RATE_HINT_HZ=120"};
     /** Own 33.3 ms producer with fixed two-refresh slots on a 60 Hz display; no guest interval-3 holds. */
     private static final String[] ONE_TICK_THIRTY_BLOCK = {
         "TOTK_FPS60=1", "TOTK_REALTIME=1", "TOTK_UNCAPPED=1", "TOTK_UNCAPPED_HZ=30", "TOTK_UNCAPPED_INTERVAL=1",
@@ -91,7 +106,7 @@ final class Settings {
             values.put(option.key, value instanceof String && option.valid((String) value) ? (String) value : option.fallback);
         }
         // A hand-edited store must not hold a combination the menu cannot produce.
-        if ("on".equals(get("frame_gen"))) values.put("frame_rate", "30");
+        normalizeFrameGeneration();
         // 1.0.0/1.0.1 had no gpu_feed key. Only a missing key adopts the chip default; explicit choices win.
         if (stored == null || !stored.containsKey("gpu_feed")) values.put("gpu_feed", gpuFeedDefault(soc));
     }
@@ -110,14 +125,31 @@ final class Settings {
     String get(String key) { return values.get(option(key).key); }
     int number(String key) { return Integer.parseInt(get(key)); }
 
-    /** Set one option, then apply the rules that tie options together: rates above 30 turn frame generation off,
-     * frame generation needs 30 fps. Invalid values are ignored. */
+    boolean frameGenerationEnabled() { return !"off".equals(get("frame_gen")); }
+    boolean qcomFrameGeneration() { return get("frame_gen").startsWith("qcom") || adaptiveFrameGeneration(); }
+    boolean adaptiveFrameGeneration() { return "adaptive".equals(get("frame_gen")); }
+    int frameGenerationRealCap() { return adaptiveFrameGeneration() ? 60 : 30; }
+    int generatedOutputHz() {
+        switch (get("frame_gen")) {
+            case "qcom2x": case "on": return 60;
+            case "qcom3x": return 90;
+            case "qcom4x": return 120;
+            case "adaptive": return number("frame_gen_target");
+            default: return 0;
+        }
+    }
+    private void normalizeFrameGeneration() {
+        if (frameGenerationEnabled()) values.put("frame_rate", String.valueOf(frameGenerationRealCap()));
+    }
+    /** A fixed multiplier uses a 30 fps producer cap; adaptive allows up to 60 real fps.
+     * Selecting an incompatible game rate turns generation off. Invalid values are ignored. */
     void set(String key, String value) {
         Option option = option(key);
         if (!option.valid(value)) return;
         values.put(key, value);
-        if (key.equals("frame_rate") && !value.equals("30")) values.put("frame_gen", "off");
-        if (key.equals("frame_gen") && value.equals("on")) values.put("frame_rate", "30");
+        if (key.equals("frame_rate") && frameGenerationEnabled()
+                && !value.equals(String.valueOf(frameGenerationRealCap()))) values.put("frame_gen", "off");
+        if (key.equals("frame_gen")) normalizeFrameGeneration();
     }
     /** The neighbouring value of a choice (wrapping), or the slider moved by step and clamped. */
     void step(String key, int direction) {
@@ -129,10 +161,10 @@ final class Settings {
     /** Qualified native 30 policies: fixed own-clock on Duo, display-locked own-clock on Thor. */
     private boolean oneTickThirty() {
         return ("Snapdragon 7 Gen 4 class".equals(chipClass) || "Snapdragon 8 Gen 2 class".equals(chipClass))
-                && "30".equals(get("frame_rate")) && !"on".equals(get("frame_gen"));
+                && "30".equals(get("frame_rate")) && !frameGenerationEnabled();
     }
     /** Frame generation and own-clock producers fix latency; they must not queue acquire slack. */
-    boolean latencyLocked() { return oneTickThirty() || "on".equals(get("frame_gen")) || "40".equals(get("frame_rate")) || "unlimited".equals(get("frame_rate")); }
+    boolean latencyLocked() { return oneTickThirty() || frameGenerationEnabled() || "40".equals(get("frame_rate")) || "unlimited".equals(get("frame_rate")); }
     /** Which sharpness slider the current upscaler uses, or null when there is no upscaler. */
     String sharpnessKey() {
         switch (get("upscaler")) {
@@ -209,7 +241,7 @@ final class Settings {
             for (int k = 0; k < PRESET_KEYS.length; k++)
                 if (PRESET_VALUES[p][k] != null && option(PRESET_KEYS[k]).tab.equals(tab)) values.put(PRESET_KEYS[k], PRESET_VALUES[p][k]);
         }
-        if ("on".equals(get("frame_gen"))) values.put("frame_rate", "30");
+        normalizeFrameGeneration();
         if (tab.equals(PERFORMANCE)) values.put("gpu_feed", gpuFeedDefault(soc));
     }
 
@@ -222,11 +254,15 @@ final class Settings {
         StringBuilder out = new StringBuilder(HEADER);
         if (dataDir != null && dataDir.startsWith("/") && dataDir.indexOf('\n') < 0 && dataDir.indexOf('\r') < 0 && dataDir.indexOf('\0') < 0)
             line(out, "TOTK_DATA_DIR=" + dataDir);
-        boolean framegen = "on".equals(get("frame_gen"));
+        boolean framegen = frameGenerationEnabled();
         boolean thirty = oneTickThirty();
         boolean forty = "40".equals(get("frame_rate"));
         boolean unlimited = "unlimited".equals(get("frame_rate"));
-        if (framegen) for (String line : FRAMEGEN_BLOCK) line(out, line);
+        if (qcomFrameGeneration()) {
+            for (String setting : QCOM_FRAMEGEN_BLOCK) line(out, setting);
+            line(out, "TOTK_FG_OUTPUT_HZ=" + generatedOutputHz());
+            line(out, "TOTK_FG_REAL_CAP_HZ=" + frameGenerationRealCap());
+        } else if (framegen) for (String setting : FRAMEGEN_BLOCK) line(out, setting);
         else {
             boolean sixty = "60".equals(get("frame_rate"));
             if (thirty) {
@@ -274,8 +310,10 @@ final class Settings {
             case "low": line(out, "TOTK_SHADOW_RES=256"); break;
             default: break;
         }
-        line(out, "TOTK_OPERATION_MODE=" + get("console_mode"));
-        line(out, "TOTK_NATIVE_UI=" + (get("native_hud").equals("on") ? "1" : "0"));
+        // QCOM needs the proven native HUD composition in handheld mode. Do not overwrite saved screen choices:
+        // leaving this experiment restores them, including when restoring another tab's defaults.
+        line(out, "TOTK_OPERATION_MODE=" + (qcomFrameGeneration() ? "handheld" : get("console_mode")));
+        line(out, "TOTK_NATIVE_UI=" + (qcomFrameGeneration() || get("native_hud").equals("on") ? "1" : "0"));
         line(out, "TOTK_OVERLAY=" + get("overlay"));
         line(out, "TOTK_OVERLAY_POS=" + get("overlay_pos"));
         line(out, "TOTK_COMPANION=" + (get("second_screen").equals("on") ? "1" : "0"));

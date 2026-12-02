@@ -22,12 +22,24 @@ ALLOWED = {'TOTK_FPS60', 'TOTK_GPU_TIME', 'TOTK_FRAMEGEN', 'TOTK_REALTIME', 'TOT
            'TOTK_AUDIO_PREFILL_MS', 'TOTK_LOCALE', 'TOTK_LANG', 'TOTK_DATA_DIR', 'TOTK_RUMBLE', 'TOTK_RUMBLE_GAIN', 'TOTK_GYRO',
            'TOTK_AUTOLOAD', 'TOTK_VK_SPLIT_PASS_DRAWS', 'TOTK_ADPF_GPU', 'TOTK_FPS60_HYSTERESIS',
            'TOTK_UNCAPPED', 'TOTK_UNCAPPED_HZ', 'TOTK_UNCAPPED_INTERVAL', 'TOTK_UNCAPPED_DISPLAY_LOCK',
-           'TOTK_FRAME_RATE_HINT', 'TOTK_FRAME_RATE_HINT_HZ'}
+           'TOTK_FRAME_RATE_HINT', 'TOTK_FRAME_RATE_HINT_HZ',
+           'TOTK_FRAMEGEN_ENGINE', 'TOTK_FG_ADAPTIVE_SLOTS', 'TOTK_FG_OUTPUT_HZ', 'TOTK_FG_REAL_CAP_HZ'}
 FRONTEND = TOTK / 'runtime/frontend_android.c'
 FRAMEGEN = ['TOTK_FPS60=0', 'TOTK_FRAMEGEN=locked', 'TOTK_REALTIME=1', 'TOTK_FRAME_LAG=0', 'TOTK_FPS_AUTO=0', 'DM_PRESENT_HZ=60',
             'DM_PRESENT_INTERVAL=game', 'TOTK_PRESENT_SLOTS=1', 'TOTK_VK_PRESENT=ahb', 'TOTK_ACQUIRE_SLACK=0',
             'TOTK_ACQUIRE_CLOCK=0', 'TOTK_PACE=0', 'TOTK_ASYNC_REPLAY=0']
 GPU_FEED = ['TOTK_VK_SPLIT_PASS_DRAWS=512', 'TOTK_ADPF_GPU=1']
+# Experimental QCOM profiles use the bounded multi-output path. These are requested
+# targets, not evidence of generated throughput or the panel's physical refresh rate.
+MULTI_FRAMEGEN = {'qcom2x': (30, 60), 'qcom3x': (30, 90), 'qcom4x': (30, 120), 'adaptive': (60, 120)}
+MULTI_TIMING = {
+    'TOTK_FPS60': '1', 'TOTK_FRAMEGEN': 'adaptive', 'TOTK_FRAMEGEN_ENGINE': 'qcom',
+    'TOTK_REALTIME': '1', 'TOTK_FRAME_LAG': '0', 'TOTK_FPS_AUTO': '0', 'TOTK_UNCAPPED': '0',
+    'DM_PRESENT_HZ': '120', 'DM_PRESENT_INTERVAL': 'game', 'TOTK_PRESENT_SLOTS': '1',
+    'TOTK_VK_PRESENT': 'ahb', 'TOTK_ACQUIRE_SLACK': '0', 'TOTK_ACQUIRE_CLOCK': '0',
+    'TOTK_PACE': '0', 'TOTK_ASYNC_REPLAY': '0', 'TOTK_FG_ADAPTIVE_SLOTS': '0',
+    'TOTK_FRAME_RATE_HINT': '1', 'TOTK_FRAME_RATE_HINT_HZ': '120',
+}
 THIRTY = ['TOTK_FPS60=1', 'TOTK_REALTIME=1', 'TOTK_UNCAPPED=1', 'TOTK_UNCAPPED_HZ=30', 'TOTK_UNCAPPED_INTERVAL=1',
           'TOTK_ACQUIRE_CLOCK=0', 'TOTK_PACE=0', 'TOTK_FPS_AUTO=0', 'TOTK_PRESENT_SLOTS=1', 'TOTK_ACQUIRE_SLACK=0']
 DUO_SOCS = ('CQ7790S', 'CQ7790M', 'SM7750', 'cq7790s', 'SM7750-AB')
@@ -469,6 +481,143 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(sum(l.startswith('TOTK_ACQUIRE_SLACK=') for l in env), 1)
         self.assertIn('TOTK_RENDER_RES=1152x648', env)
         self.assertFalse(any(l.startswith(('DM_DETCLOCK', 'TOTK_MFX', 'TOTK_GPU_TIME')) for l in env))
+
+    def test_multi_framegen_profiles_request_distinct_real_and_output_caps(self):
+        for mode, (real_cap, output_cap) in MULTI_FRAMEGEN.items():
+            for soc in (None, 'QCS8550', 'CQ8725S', 'CQ7790S'):
+                with self.subTest(mode=mode, soc=soc):
+                    # The native backend retains hardware admission. The settings
+                    # model must neither manufacture a tested-device claim nor
+                    # accidentally inherit Odin's native60 lag/hysteresis policy.
+                    env = dict(line.split('=', 1) for line in self.env(soc=soc, frame_gen=mode,
+                               frame_rate='unlimited', gpu_feed='on', latency='smoothest'))
+                    self.assertEqual({key: env.get(key) for key in MULTI_TIMING}, MULTI_TIMING)
+                    self.assertEqual(env.get('TOTK_FG_REAL_CAP_HZ'), str(real_cap))
+                    self.assertEqual(env.get('TOTK_FG_OUTPUT_HZ'), str(output_cap))
+                    self.assertEqual(env.get('TOTK_NATIVE_UI'), '1')
+                    self.assertEqual(env.get('TOTK_OPERATION_MODE'), 'handheld')
+                    self.assertNotIn('TOTK_FPS60_HYSTERESIS', env)
+                    self.assertNotIn('TOTK_VK_SPLIT_PASS_DRAWS', env)
+                    self.assertNotIn('TOTK_ADPF_GPU', env)
+                    self.assertNotIn('TOTK_UNCAPPED_HZ', env)
+            self.assertEqual(self.run_probe(f'latency frame_gen={mode}'), ['true'])
+            self.assertEqual(self.run_probe(f'latencyhint QCS8550 frame_gen={mode}'), ['Set by frame generation'])
+            self.assertEqual(self.run_probe(f'preset frame_gen={mode}'), ['custom'])
+
+    def test_multi_framegen_option_migration_cycle_and_rate_constraints(self):
+        choices = ('off', 'on', 'qcom2x', 'qcom3x', 'qcom4x', 'adaptive')
+        for index, mode in enumerate(choices):
+            with self.subTest(mode=mode):
+                stored, stepped, previous = map(self.values, self.run_probe(
+                    f'stored101 QCS8550 frame_gen={mode}',
+                    f'step frame_gen 1 frame_gen={mode}',
+                    f'step frame_gen -1 frame_gen={mode}'))
+                self.assertEqual(stored['frame_gen'], mode)
+                self.assertEqual(stepped['frame_gen'], choices[(index + 1) % len(choices)])
+                self.assertEqual(previous['frame_gen'], choices[(index - 1) % len(choices)])
+        for mode, (real_cap, _) in MULTI_FRAMEGEN.items():
+            stored, selected, unchanged = map(self.values, self.run_probe(
+                f'stored frame_rate=unlimited frame_gen={mode}',
+                f'set frame_rate=unlimited frame_gen={mode}',
+                f'set frame_gen={mode} frame_rate={real_cap}'))
+            for result in (stored, selected, unchanged):
+                self.assertEqual((result['frame_gen'], result['frame_rate']), (mode, str(real_cap)))
+            for other_rate in ('30', '40', '60', 'unlimited'):
+                if other_rate == str(real_cap):
+                    continue
+                changed = self.values(self.run_probe(f'set frame_gen={mode} frame_rate={other_rate}')[0])
+                self.assertEqual((changed['frame_gen'], changed['frame_rate']), ('off', other_rate))
+
+    def test_adaptive_target_accepts_all_integer_targets_and_only_canonical_values(self):
+        targets = tuple(str(n) for n in range(30, 121))
+        stored = self.run_probe(*(f'stored frame_gen=adaptive frame_gen_target={target}' for target in targets))
+        self.assertEqual([self.values(line)['frame_gen_target'] for line in stored], list(targets))
+        for target in ('30', '59', '73', '90', '119', '120'):
+            with self.subTest(target=target):
+                env = self.env(frame_gen='adaptive', frame_gen_target=target)
+                self.assertIn('TOTK_FG_OUTPUT_HZ=' + target, env)
+                self.assertIn('TOTK_FG_REAL_CAP_HZ=60', env)
+                self.assertIn('DM_PRESENT_HZ=120', env)  # target and requested panel clock stay distinct
+        for invalid in ('', '-1', '29', '121', '1000', '120.0', '030', '+60', 'bad'):
+            with self.subTest(invalid=invalid):
+                stored, changed = map(self.values, self.run_probe(
+                    f'stored frame_gen_target={invalid}', f'set frame_gen_target=73 frame_gen_target={invalid}'))
+                self.assertEqual(stored['frame_gen_target'], '120')
+                self.assertEqual(changed['frame_gen_target'], '73')
+        down, up, wrap_down, wrap_up = map(self.values, self.run_probe(
+            'step frame_gen_target -1 frame_gen_target=73', 'step frame_gen_target 1 frame_gen_target=73',
+            'step frame_gen_target -1 frame_gen_target=30', 'step frame_gen_target 1 frame_gen_target=120'))
+        self.assertEqual([v['frame_gen_target'] for v in (down, up, wrap_down, wrap_up)], ['72', '74', '120', '30'])
+
+    def test_custom_target_is_inactive_in_fixed_modes_and_retained_for_adaptive(self):
+        for mode, (_, output_cap) in MULTI_FRAMEGEN.items():
+            if mode == 'adaptive':
+                continue
+            self.assertIn('TOTK_FG_OUTPUT_HZ=' + str(output_cap), self.env(frame_gen=mode, frame_gen_target='73'))
+        for legacy in ('off', 'on'):
+            self.assertEqual(self.env(frame_gen=legacy, frame_gen_target='73'), self.env(frame_gen=legacy))
+        self.assertIn('TOTK_FG_OUTPUT_HZ=73|', self.run_probe(
+            'envset en-GB frame_gen_target=73 frame_gen=adaptive frame_gen=qcom4x frame_gen=adaptive')[0])
+        reset = self.values(self.run_probe('defaults performance QCS8550 frame_gen=adaptive frame_gen_target=73')[0])
+        self.assertEqual((reset['frame_gen'], reset['frame_gen_target']), ('off', '120'))
+
+    def test_leaving_multi_framegen_clears_all_experimental_runtime_settings(self):
+        for mode, (real_cap, _) in MULTI_FRAMEGEN.items():
+            with self.subTest(mode=mode):
+                actual = self.run_probe(f'envsetsoc QCS8550 en-GB frame_gen_target=73 frame_gen={mode} frame_gen=off')
+                expected = self.run_probe(f'envsoc QCS8550 en-GB frame_rate={real_cap}')
+                self.assertEqual(actual, expected)
+                self.assertEqual(self.run_probe(f'envset en-GB frame_gen={mode} frame_gen=on'),
+                                 self.run_probe('env en-GB frame_gen=on'))
+                for preset in LEGACY_PRESET_ENV:
+                    self.assertEqual(self.run_probe(f'envpreset {preset} en-GB frame_gen={mode} frame_gen_target=73'),
+                                     self.run_probe(f'envpreset {preset} en-GB'))
+                self.assertEqual(self.env(frame_gen=mode, gpu_feed='on'), self.env(frame_gen=mode, gpu_feed='off'))
+
+    def test_multi_framegen_effective_screen_requirements_preserve_user_choices(self):
+        for mode in MULTI_FRAMEGEN:
+            with self.subTest(mode=mode):
+                # The mode requires these effective values. Turning it off must
+                # restore both user's choices, including a deliberately off HUD.
+                stored = self.values(self.run_probe(f'stored frame_gen={mode} console_mode=docked native_hud=off')[0])
+                self.assertEqual((stored['console_mode'], stored['native_hud']), ('docked', 'off'))
+                env = self.env(**stored)
+                self.assertIn('TOTK_OPERATION_MODE=handheld', env)
+                self.assertIn('TOTK_NATIVE_UI=1', env)
+                restored = self.run_probe(f'envset en-GB console_mode=docked native_hud=off frame_gen={mode} frame_gen=off')[0]
+                self.assertIn('TOTK_OPERATION_MODE=docked|', restored)
+                self.assertIn('TOTK_NATIVE_UI=0|', restored)
+
+    def test_runtime_accepts_menu_framegen_contract_and_preserves_developer_override(self):
+        compiler = shlex.split(os.environ.get('CC', 'cc'))
+        if not compiler or not shutil.which(compiler[0]):
+            self.skipTest('A native C compiler is required')
+        source = FRONTEND.read_text()
+        parser = source[source.index('static const char *const settings_keys[] = {'):
+                        source.index('static void env_default(')]
+        keys = ('TOTK_FRAMEGEN_ENGINE', 'TOTK_FG_ADAPTIVE_SLOTS', 'TOTK_FG_OUTPUT_HZ', 'TOTK_FG_REAL_CAP_HZ')
+        with tempfile.TemporaryDirectory(prefix='totk-multi-framegen-parser-') as temp:
+            directory = Path(temp)
+            probe, binary = directory / 'probe.c', directory / 'probe'
+            probe.write_text('#define _GNU_SOURCE\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n' + parser +
+                             '\nint main(int argc, char **argv) {\n'
+                             'for (int i=3;i<argc;i++) unsetenv(argv[i]);\nsettings_file(argv[1]);\n'
+                             'for (int i=3;i<argc;i++) printf("menu %s=%s\\n", argv[i], getenv(argv[i]));\n'
+                             'env_file(argv[2]);\n'
+                             'for (int i=3;i<argc;i++) printf("developer %s=%s\\n", argv[i], getenv(argv[i]));\nreturn 0;\n}\n')
+            subprocess.run([*compiler, '-std=c11', str(probe), '-o', str(binary)],
+                           check=True, capture_output=True, text=True)
+            menu, developer = directory / 'settings.env', directory / 'totk.env'
+            menu.write_text(self.run_probe('env en-GB frame_gen=adaptive frame_gen_target=73')[0].replace('|', '\n'))
+            developer.write_text('TOTK_FG_OUTPUT_HZ=90\nTOTK_FG_REAL_CAP_HZ=30\n')
+            result = subprocess.run([str(binary), str(menu), str(developer), *keys],
+                                    check=True, capture_output=True, text=True)
+            self.assertNotIn('ignored', result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [
+                'menu TOTK_FRAMEGEN_ENGINE=qcom', 'menu TOTK_FG_ADAPTIVE_SLOTS=0',
+                'menu TOTK_FG_OUTPUT_HZ=73', 'menu TOTK_FG_REAL_CAP_HZ=60',
+                'developer TOTK_FRAMEGEN_ENGINE=qcom', 'developer TOTK_FG_ADAPTIVE_SLOTS=0',
+                'developer TOTK_FG_OUTPUT_HZ=90', 'developer TOTK_FG_REAL_CAP_HZ=30'])
 
     def test_language_and_locale(self):
         self.assertIn('TOTK_LOCALE=zh-Hant-TW', self.env('zh-Hant-TW'))

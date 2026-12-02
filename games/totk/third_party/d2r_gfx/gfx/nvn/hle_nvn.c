@@ -3064,7 +3064,8 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
          * and60/120Hz changes; high-refresh fade/LOD safety is provisional. */
         static uint64_t adaptive_last_release;
         uint64_t now=now_ns(), refresh=runtime_android_display_period(1);
-        uint64_t deadline=fg_adaptive_pace_deadline(adaptive_last_release,now,refresh);
+        uint64_t deadline=fg_adaptive_pace_deadline_cap(adaptive_last_release,now,refresh,
+            runtime_fps_adaptive_real_cap_hz());
         if (deadline>now) sleep_until_ns(deadline);
         adaptive_last_release=now_ns();
     }

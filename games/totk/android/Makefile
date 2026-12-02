@@ -242,7 +242,7 @@ $(VKTEST_FRONTEND): $(TOTK)/android/gfx/test_vktexcopy_frontend.c $(TOTK)/third_
 -include $(VKTEST_FRONTEND:.o=.d)
 $(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest): $(TOTK)/runtime/fps_hybrid_runtime.h $(TOTK)/android/gfx/fps_hybrid.h $(TOTK)/android/gfx/fps_auto_scene.h
 $(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest): $(TOTK)/runtime/fps_adaptive_runtime.h
-$(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkpcachetest poolfintest vkreplaypintest): $(TOTK)/android/gfx/framegen_adaptive_present.h $(TOTK)/android/gfx/framegen_adaptive_defaults.h
+$(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkpcachetest poolfintest vkreplaypintest): $(TOTK)/android/gfx/framegen_adaptive_present.h $(TOTK)/android/gfx/framegen_adaptive_defaults.h $(TOTK)/android/gfx/framegen_output.h
 $(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkpcachetest poolfintest vkreplaypintest): $(TOTK)/android/gfx/vk_post_spv.h $(TOTK)/android/gfx/vk_post_lut.h $(TOTK)/android/gfx/vk_framegen_spv.h $(TOTK)/android/gfx/vk_clear_mask_spv.h
 $(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkpcachetest poolfintest vkreplaypintest): $(TOTK)/android/gfx/vk_framegen_qcom.h $(TOTK)/android/gfx/vk_framegen_qcom_spv.h $(TOTK)/android/gfx/framegen_budget_external.h $(TOTK)/android/gfx/framegen_qcom_policy.h
 $(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkpcachetest poolfintest vkreplaypintest): $(TOTK)/android/gfx/vk_framegen_lsfg.h $(TOTK)/android/gfx/framegen_budget_lsfg.h
@@ -445,6 +445,7 @@ fpsadaptivetest: $(OUT)/fpsadaptivetest
 $(OUT)/fpsadaptivetest: $(TOTK)/runtime/test_fps_adaptive_runtime.c $(TOTK)/runtime/fps_adaptive_runtime.c $(TOTK)/runtime/fps_adaptive_runtime.h $(TOTK)/runtime/fps_hybrid_runtime.c $(TOTK)/runtime/fps_hybrid_runtime.h $(TOTK)/android/gfx/fps_auto_scene.h $(TOTK)/android/gfx/fps_hybrid.h
 	@mkdir -p $(dir $@)
 	$(CC) $(HOSTTEST_FLAGS) -D_GNU_SOURCE -DGPU_VK -DTOTK_VK_TESTS -o $@ $(filter %.c,$^) -lm -lpthread
+$(OUT)/fpsadaptivetest: $(TOTK)/android/gfx/framegen_output.h
 fps60patchtest: $(OUT)/fps60patchtest
 $(OUT)/fps60patchtest: $(TOTK)/runtime/test_v143_fps60_patch_table.c $(TOTK)/runtime/game_patches_v143.c $(TOTK)/runtime/game_patches.h $(TOTK)/runtime/runtime.h
 	@mkdir -p $(dir $@)
@@ -513,6 +514,11 @@ $(OUT)/framegenadaptivetest: $(TOTK)/android/gfx/test_framegen_adaptive.c $(TOTK
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $< -lm
 	@echo "built $@"
 framegenadaptivepresenttest: $(OUT)/framegenadaptivepresenttest
+framegenoutputtest: $(OUT)/framegenoutputtest
+$(OUT)/framegenoutputtest: $(TOTK)/android/gfx/test_framegen_output.c $(TOTK)/android/gfx/framegen_output.h $(TOTK)/android/gfx/framegen_adaptive_plan.h $(TOTK)/android/gfx/framegen_adaptive.h $(TOTK)/android/gfx/framegen_adaptive_pace.h
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $< -lm
+$(OUT)/framegenadaptivetest: $(TOTK)/android/gfx/framegen_output.h
 $(OUT)/framegenadaptivepresenttest: $(TOTK)/android/gfx/test_framegen_adaptive_present.c $(TOTK)/android/gfx/framegen_adaptive_present.h
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $<
@@ -583,7 +589,7 @@ $(OUT)/companiontest: $(TOTK)/tests/companion/test_companion.c $(TOTK)/runtime/c
 clean:
 	rm -rf $(OUT)/obj $(OUT)/obj-app $(OUT)/totk-native $(OUT)/libtotk.so $(OUT)/vkprobe $(OUT)/vktest $(OUT)/vkdrawtest $(OUT)/vkrectest $(OUT)/vkrecspantest $(OUT)/vkpipetest $(OUT)/threadplacetest $(OUT)/frametimelinetest $(OUT)/framefencetest $(OUT)/acquireclocktest $(OUT)/displaypacetest $(OUT)/displayclocktest $(OUT)/acquireslacktest $(OUT)/predictpacetest $(OUT)/predictbudgettest $(OUT)/adrenogmemtest $(OUT)/fpsautotest $(OUT)/fpsautoscenetest $(OUT)/fpsautoblocktest $(OUT)/presentfencetest $(OUT)/vkdrawtest-app $(OUT)/vkoverlaytest $(OUT)/vkposttest $(OUT)/vkdraw-seed $(OUT)/companiontest $(DEV_BUILD_STAMP)
 	rm -f $(OUT)/framegenslottest $(OUT)/presentslottest $(OUT)/framegenmathtest $(OUT)/framegenbudgettest $(OUT)/vkframegentest $(OUT)/framegendeptest $(OUT)/gpuitimingtest $(OUT)/fpshybridtest $(OUT)/psotracetest $(OUT)/uploadpooltest
-	rm -f $(OUT)/framegenadaptivetest $(OUT)/framegenadaptivepresenttest $(OUT)/fpsadaptivetest $(OUT)/presentretiretest
+	rm -f $(OUT)/framegenadaptivetest $(OUT)/framegenadaptivepresenttest $(OUT)/framegenoutputtest $(OUT)/fpsadaptivetest $(OUT)/presentretiretest
 	rm -f $(OUT)/framegenadaptiveslottest $(OUT)/adaptiveslotclocktest $(OUT)/framegenqcompreparedtest $(OUT)/framegenadaptivepublicationtest $(OUT)/framegenadaptivelatchtest
 	rm -f $(OUT)/vkframegenpreparedtest
 	rm -f $(OUT)/screenclassifytest
@@ -595,7 +601,7 @@ clean:
 .PHONY: all clean vkprobe vktest vktest-app threadplacetest frametimelinetest framefencetest acquireclocktest displaypacetest displayclocktest acquireslacktest predictpacetest predictbudgettest adrenogmemtest fpsautotest fpsautoscenetest fpsautoblocktest presentfencetest vktest-overlay vkposttest companiontest FORCE psotracetest
 .PHONY: framegenslottest presentslottest vkframegentest framegenmathtest framegenbudgettest framegendeptest gpuitimingtest
 .PHONY: fpshybridtest fps60patchtest
-.PHONY: framegenadaptivetest framegenadaptivepresenttest fpsadaptivetest presentretiretest
+.PHONY: framegenadaptivetest framegenadaptivepresenttest framegenoutputtest fpsadaptivetest presentretiretest
 .PHONY: framegenadaptiveslottest adaptiveslotclocktest framegenqcompreparedtest framegenadaptivepublicationtest framegenadaptivelatchtest
 .PHONY: vkframegenpreparedtest
 .PHONY: vktest-native-ui

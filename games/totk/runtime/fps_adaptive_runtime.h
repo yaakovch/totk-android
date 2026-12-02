@@ -8,8 +8,13 @@ typedef struct {
 } runtime_fps_adaptive_frame;
 #ifdef GPU_VK
 int runtime_fps_adaptive_selected(void);
-/* Adaptive alone chooses host interval1 at60Hz,2 at120Hz. The acquire release
- * limiter additionally caps actual real frames at60. Guest state is untouched. */
+/* Output target0 follows the physical display; selected real ceiling is30/60,
+ * further reduced when a custom output target is below it. */
+unsigned runtime_fps_adaptive_output_hz(void);
+unsigned runtime_fps_adaptive_real_cap_hz(void);
+unsigned runtime_fps_adaptive_max_children(void);
+/* Adaptive chooses a whole physical interval compatible with the real cap.
+ * The post-wait release limiter independently enforces it. Guest state is untouched. */
 unsigned runtime_fps_adaptive_acquire(uint64_t now, uint64_t refresh, unsigned guest);
 /* Called once by HLE before synchronous present, with fps_auto_scene inputs.
  * now is observation time, not simulation phase; anchor_ns never changes here. */
@@ -28,6 +33,9 @@ void runtime_fps_adaptive_pipeline(uint64_t now);
 void runtime_fps_adaptive_grace(uint64_t now, uint64_t duration);
 #else
 static inline int runtime_fps_adaptive_selected(void) { return 0; }
+static inline unsigned runtime_fps_adaptive_output_hz(void) { return 0; }
+static inline unsigned runtime_fps_adaptive_real_cap_hz(void) { return 60; }
+static inline unsigned runtime_fps_adaptive_max_children(void) { return 4; }
 static inline unsigned runtime_fps_adaptive_acquire(uint64_t n, uint64_t r, unsigned g) {
     (void)n; (void)r; return g;
 }

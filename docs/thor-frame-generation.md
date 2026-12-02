@@ -1,0 +1,181 @@
+# TotK FG Lab: Thor multipliers and adaptive output
+
+This is an **experimental fork** of [AurelioB/totk-android](https://github.com/AurelioB/totk-android),
+starting from upstream commit `56c48513fe2197059957093c8f890a90b1d15a72`.
+It makes the existing Qualcomm generation path accessible from the menu and adds
+bounded output-target and producer-rate policies. It is intended for the AYN Thor.
+The fork's changes are not a claim of upstream endorsement or device qualification.
+
+## What you can select
+
+Open **Graphics → Performance → Frame generation**.
+
+| Menu choice | Real game-frame ceiling | Generated-frame ceiling | Output target |
+| --- | --- | --- | --- |
+| **1× / Off** | The selected game frame rate | None | Native game output |
+| **2× Original** | Existing fixed 30 fps policy | One intermediate frame | Existing 60 fps interpolation |
+| **2× Thor** | 30 fps | At most one predicted frame per real frame | Up to 60 fps |
+| **3× Thor** | 30 fps | At most two predicted frames per real frame | Up to 90 fps |
+| **4× Thor** | 30 fps | At most three predicted frames per real frame | Up to 120 fps |
+| **Adaptive Thor** | Up to 60 fps, reduced if the output target is lower | The count adapts to observed source intervals and output budget | Any whole-number target from 30 to 120 fps |
+
+For Adaptive, the next row, **Adaptive output target**, changes by one fps with
+the arrows or D-pad. The default is 120. Its value is remembered when you select
+another generation mode. It has no effect outside Adaptive.
+
+“4×” means up to four output pictures **including the real frame**, not four
+generated frames plus the real one. A game delivering 28 real fps in fixed 4×
+mode therefore has a ceiling of 112 output fps, with actual output potentially
+lower. Adaptive can vary its count toward the chosen target instead of keeping
+a fixed multiplier.
+
+The generation modes are off by default. The original Smooth preset still
+selects the original 30 → 60 interpolation with its existing timing and settings.
+Changing the game frame rate to a value incompatible with the chosen generation
+mode turns generation off.
+
+## Display cadence and performance
+
+The new Thor modes request a 120 Hz Android display mode. They do not override
+Android's actual display mode or the user's system refresh-rate setting.
+The native implementation continues to admit only the existing 60/120 Hz clock
+ranges. On an actual 60 Hz display the output budget is capped at 60; unsupported
+refresh clocks leave generation inactive.
+
+A 120 Hz screen has a new display slot every approximately 8.33 ms. A 60 fps
+output can use every second slot and a 120 fps output can use every slot. A 90 fps
+output must mix intervals; it cannot have perfectly even 11.11 ms intervals on
+that screen. Other targets that do not divide the physical refresh evenly have
+the same limitation. A selectable target is a ceiling and scheduling request,
+not a measurement of physical scanout.
+
+The real game producer is limited independently after texture and GPU waits,
+including after stalls and resets. It cannot make a catch-up burst because
+generated frames are available. For custom targets below 60 fps, the effective
+real-frame ceiling is reduced to the selected target; whole display intervals
+can limit the real producer further, with eligible generated frames filling gaps.
+
+Generation still needs two eligible sources, a valid scene and simulation clock,
+and sufficient GPU time. It suspends below the existing 25 real fps threshold,
+while loading, after scene/camera cuts and in other unsupported conditions.
+Missed or rejected generated pictures are dropped; they do not become queued
+work to be delivered later. Thermal limits, GPU contention and expensive scenes
+can all prevent the selected target from being reached.
+
+The application's game FPS counter is not proof of generated/displayed FPS.
+Use native diagnostics and Android display timestamps to distinguish real game
+frames, generated attempts, accepted presentation and physical display behavior.
+Visual review remains necessary for prediction artifacts and timing problems.
+
+## Which engine it uses
+
+**Original 2×** preserves the existing camera/depth interpolation path.
+The new **Thor** modes use the repository's existing Qualcomm/AFME prediction
+backend, not Lossless Scaling. Prediction estimates a later scene from earlier
+real scenes and composes the retained real HUD over it.
+
+Upstream already includes an experimental Lossless Scaling backend for a user's
+own purchased DLL, but explicitly disables adaptive LSFG pending repair and
+qualification of a whole-scene doubling defect. This fork preserves that
+restriction. It neither includes nor downloads `Lossless.dll`, proprietary
+translated shaders, game files or console keys. No DLL is required for the new
+Thor menu options.
+
+The runtime's exact AYN Thor / Qualcomm / Turnip Adreno 740 admission remains in
+place. The menu does not turn a different device into an admitted one. Unsupported
+hardware or drivers keep real-only output; a failure is not silently replaced
+with a different adaptive generator.
+
+## Install and first trial
+
+Use the **TotK FG Lab** APK, package **`com.aure.totk.test`**, version
+**`1.1.0-fg.1`**. This is a separate application from upstream's `com.aure.totk`.
+It uses its own private settings, saves and signing key. Keep the original
+installed; the lab APK is not an update for its package.
+
+1. Install the lab APK through Android's normal package installer.
+2. Complete the lab's setup using your own game dump. A separate app does not
+   automatically inherit the original app's private prepared game files.
+3. If you want an existing save, export it through the original app's Saves
+   menu and import the exported copy into the lab. Keep that export as a backup.
+4. Set the Thor's main display to 120 Hz using its normal system controls.
+5. Start with **4× Thor** if you want a 30 fps game with a 120 fps output target,
+   or **Adaptive Thor**, target **120**, if you want the real game to vary up to
+   60 fps. Compare against **1× / Off** and **2× Original** in the same scene.
+6. The new modes use **Handheld** and **Native HUD On** while active. The screen
+   settings show these effective values; your previous choices return when you
+   leave the experiment. The GPU feed option is inactive during generation.
+
+For an initial performance comparison, use the same render resolution and the
+same save/scene in each arm. If real FPS falls or the picture develops artifacts,
+try a lower generation target or turn generation off. Do not use an on-screen
+recording's FPS alone to judge the panel: recording can change GPU load.
+
+Avoid running the two apps against the same writable game-data directory at the
+same time. The lab's development version does not use the upstream stable updater.
+Future lab updates must use the same lab signing key.
+
+## Implementation contract
+
+The new modes explicitly select the existing multi-output adaptive path with
+`TOTK_FG_ADAPTIVE_SLOTS=0`. The newer prepared-slot path supports one child per
+real source; this fork does not relabel it as a multi-child scheduler or remove
+its ownership restrictions.
+
+Common menu-generated values:
+
+```ini
+TOTK_FPS60=1
+TOTK_FRAMEGEN=adaptive
+TOTK_FRAMEGEN_ENGINE=qcom
+TOTK_REALTIME=1
+TOTK_FRAME_LAG=0
+TOTK_FPS_AUTO=0
+TOTK_UNCAPPED=0
+DM_PRESENT_HZ=120
+DM_PRESENT_INTERVAL=game
+TOTK_PRESENT_SLOTS=1
+TOTK_VK_PRESENT=ahb
+TOTK_ACQUIRE_SLACK=0
+TOTK_ACQUIRE_CLOCK=0
+TOTK_PACE=0
+TOTK_ASYNC_REPLAY=0
+TOTK_FG_ADAPTIVE_SLOTS=0
+TOTK_FRAME_RATE_HINT=1
+TOTK_FRAME_RATE_HINT_HZ=120
+TOTK_OPERATION_MODE=handheld
+TOTK_NATIVE_UI=1
+```
+
+| Mode | `TOTK_FG_OUTPUT_HZ` | `TOTK_FG_REAL_CAP_HZ` |
+| --- | --- | --- |
+| 2× Thor | `60` | `30` |
+| 3× Thor | `90` | `30` |
+| 4× Thor | `120` | `30` |
+| Adaptive Thor | Selected integer `30`–`120` | `60` |
+
+The native parser requires canonical integers and fails closed on invalid values.
+The configured cap of 30 with target 60/90/120 identifies the fixed multiplier
+profiles and limits children to one/two/three respectively. Adaptive uses a
+configured cap of 60 even when a low output target reduces its effective cap.
+
+With neither new selector present, upstream's existing adaptive behavior is
+retained. Setting either new selector requires explicit
+`TOTK_FG_ADAPTIVE_SLOTS=0`. The ordinary off, locked, hybrid and original
+interpolation paths remain outside this new policy. A developer's existing
+`totk.env` still overrides menu settings and can cause the native gates to refuse
+a combination; remove stale overrides when testing the menu alone.
+
+## Validation boundaries
+
+See [the build instructions](fg-lab-build.md) for reproducible source builds,
+prebuilt-component provenance, signature verification and content auditing.
+Host tests exercise settings migration, all 91 target values, invalid input,
+real-frame caps, fractional counting, bounded child slots, strict release timing,
+mode transitions and the preserved hardware/LSFG refusal gates.
+
+These are synthetic host policy and packaging checks. A successful ARM64 Android
+build is additional evidence that the implementation compiles and packages; it
+does not establish Qualcomm driver execution, gameplay stability, image quality,
+input latency, power use or sustained 120 FPS on the Thor. Device results must be
+recorded separately with the exact APK checksum and source commit.

@@ -18,7 +18,8 @@ static const char *const options[] = {
     "TOTK_FRAMEGEN", "TOTK_FRAMEGEN_ENGINE", "TOTK_FPS60", "TOTK_REALTIME",
     "TOTK_FPS_AUTO", "TOTK_UNCAPPED", "TOTK_PRESENT_SLOTS", "TOTK_NATIVE_UI",
     "TOTK_ASYNC_REPLAY", "DM_DETCLOCK", "DM_PRESENT_HZ", "DM_PRESENT_INTERVAL",
-    "TOTK_ACQUIRE_SLACK", "TOTK_ACQUIRE_CLOCK", "TOTK_PACE", "TOTK_MFX"
+    "TOTK_ACQUIRE_SLACK", "TOTK_ACQUIRE_CLOCK", "TOTK_PACE", "TOTK_MFX",
+    "TOTK_FG_OUTPUT_HZ", "TOTK_FG_REAL_CAP_HZ", "TOTK_FG_ADAPTIVE_SLOTS"
 };
 static void baseline(void) {
     for (unsigned i = 0; i < sizeof options / sizeof *options; i++) unsetenv(options[i]);
@@ -110,6 +111,53 @@ static void gate_matrix(void) {
             if (modes[i]) setenv("TOTK_FRAMEGEN", modes[i], 1); else unsetenv("TOTK_FRAMEGEN");
             assert(!runtime_fps_adaptive_selected() && !runtime_fps_hybrid_selected());
             assert(runtime_fps_adaptive_acquire(second, refresh, 2) == 2);
+            _exit(0);
+        }
+        child_ok(pid);
+    }
+}
+static void output_profiles(void) {
+    static const struct {
+        const char *output,*cap,*slots,*engine;
+        unsigned admitted,effective_cap,max_children;
+    } profiles[]={
+        {"60","30","0","qcom",1,30,1},
+        {"90","30","0","qcom",1,30,2},
+        {"120","30","0","qcom",1,30,3},
+        {"120","60","0","qcom",1,60,4},
+        {"73","60","0","qcom",1,60,4},
+        {"45","60","0","qcom",1,45,4},
+        {"30","60","0","qcom",1,30,4},
+        {"120","60",NULL,"qcom",0,60,4},
+        {"120","60","1","qcom",0,60,4},
+        {"120","60","0","lsfg",0,60,4},
+        {"90","30","0","camera",0,60,4},
+        {"121","60","0","qcom",0,60,4},
+        {"060","60","0","qcom",0,60,4},
+        {"120","45","0","qcom",0,60,4}
+    };
+    for (unsigned i=0;i<sizeof profiles/sizeof *profiles;i++) {
+        pid_t pid=fork();
+        if (!pid) {
+            baseline();
+            setenv("TOTK_FG_OUTPUT_HZ",profiles[i].output,1);
+            setenv("TOTK_FG_REAL_CAP_HZ",profiles[i].cap,1);
+            setenv("TOTK_FRAMEGEN_ENGINE",profiles[i].engine,1);
+            if (profiles[i].slots) setenv("TOTK_FG_ADAPTIVE_SLOTS",profiles[i].slots,1);
+            assert(runtime_fps_adaptive_selected()==(int)profiles[i].admitted);
+            assert(runtime_fps_adaptive_real_cap_hz()==profiles[i].effective_cap);
+            assert(runtime_fps_adaptive_max_children()==profiles[i].max_children);
+            unsigned target=runtime_fps_adaptive_output_hz();
+            assert(target==(profiles[i].admitted ? (unsigned)atoi(profiles[i].output) : 0));
+            unsigned c=profiles[i].effective_cap;
+            assert(runtime_fps_adaptive_acquire(second,refresh,2)==
+                (profiles[i].admitted ? (60+c-1)/c : 2));
+            assert(runtime_fps_adaptive_acquire(second+1,8333333,2)==
+                (profiles[i].admitted ? (120+c-1)/c : 2));
+            /* Unsupported clocks and guest intervals do not inherit an output
+             * request's integer cadence or authorize generated frames. */
+            assert(runtime_fps_adaptive_acquire(second+2,11111111,2)==2);
+            assert(runtime_fps_adaptive_acquire(second+3,8333333,3)==3);
             _exit(0);
         }
         child_ok(pid);
@@ -487,6 +535,7 @@ static void trace_passive(void) {
 }
 int main(void) {
     gate_matrix();
+    output_profiles();
     run(early_lifecycle);
     run(accumulation);
     run(resets);

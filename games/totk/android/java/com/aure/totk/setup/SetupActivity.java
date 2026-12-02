@@ -1328,7 +1328,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         Widgets.Panel list = panel(80, listTop, 1040, 906 - listTop, false, 28, 28);
         List<String> keys = new ArrayList<>();
         switch (tab) {
-            case Settings.PERFORMANCE: keys.addAll(Arrays.asList("frame_rate", "frame_gen", "render_res", "latency", "gpu_feed")); break;
+            case Settings.PERFORMANCE: keys.addAll(Arrays.asList("frame_rate", "frame_gen", "frame_gen_target", "render_res", "latency", "gpu_feed")); break;
             case Settings.PICTURE: keys.addAll(Arrays.asList("upscaler", "sharpness", "aa", "shadows")); break;
             default:
                 keys.addAll(Arrays.asList("console_mode", "native_hud", "overlay", "overlay_pos"));
@@ -1361,9 +1361,10 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     /** One option row: a ‹ value › selector, or the sharpness slider bound to the current upscaler's value. */
     private void settingRow(LinearLayout parent, String key) {
         String labelKey = key.equals("sharpness") ? "sharpness_fsr" : key;
-        // Five Performance rows share the space below the preset cards; keep the last selector inside the panel.
-        float gap = Settings.option(labelKey).tab.equals(Settings.PERFORMANCE) ? 6 : 18;
-        Widgets.Row row = listRow(parent, "opt:" + key, Strings.optionLabel(labelKey), Strings.optionHint(labelKey), 92, gap);
+        // Six Performance rows fit below the preset cards, including the one-fps adaptive target selector.
+        boolean performance = Settings.option(labelKey).tab.equals(Settings.PERFORMANCE);
+        float gap = performance ? 6 : 18;
+        Widgets.Row row = listRow(parent, "opt:" + key, Strings.optionLabel(labelKey), Strings.optionHint(labelKey), performance ? 72 : 92, gap);
         row.setFocusableInTouchMode(true);   // a tap selects the row (and shows its detail); the arrows change it
         if (key.equals("sharpness")) {
             Widgets.Slider slider = new Widgets.Slider(this, row, value -> {
@@ -1408,6 +1409,18 @@ public final class SetupActivity extends Activity implements SetupService.Listen
             if (key.equals("latency")) {
                 row.dimmed(settings.latencyLocked());
                 row.hint.setText(settings.latencyLocked() ? Strings.latencyConstraint(settings) : Strings.optionHint(key));
+            } else if (key.equals("frame_gen_target")) {
+                row.dimmed(!settings.adaptiveFrameGeneration());
+                row.hint.setText(settings.adaptiveFrameGeneration() ? Strings.optionHint(key) : "Select Adaptive Thor to use this target");
+            } else if (key.equals("native_hud") || key.equals("console_mode")) {
+                row.dimmed(settings.qcomFrameGeneration());
+                if (settings.qcomFrameGeneration()) {
+                    ((Widgets.Selector) value).set(key.equals("native_hud") ? "On" : "Handheld", 0, 0);
+                    row.hint.setText("Set by Thor frame generation · your choice is retained");
+                } else row.hint.setText(Strings.optionHint(key));
+            } else if (key.equals("gpu_feed")) {
+                row.dimmed(settings.frameGenerationEnabled());
+                row.hint.setText(settings.frameGenerationEnabled() ? Strings.LOCKED_FRAMEGEN : Strings.optionHint(key));
             }
         }
         String preset = settings.preset();
@@ -1453,7 +1466,8 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     private static int cost(String key, String value) {
         switch (key) {
             case "frame_rate": return value.equals("unlimited") ? 5 : value.equals("60") ? 4 : value.equals("40") ? 3 : 2;
-            case "frame_gen": return value.equals("on") ? 3 : 0;
+            case "frame_gen": return value.equals("off") ? 0 : value.equals("qcom4x") || value.equals("adaptive") ? 5 : value.equals("qcom3x") ? 4 : 3;
+            case "frame_gen_target": return 0;
             case "gpu_feed": return value.equals("on") ? 1 : 0;
             case "render_res": return value.equals("960x540") ? 1 : value.equals("1152x648") ? 2 : 3;
             case "upscaler": return value.equals("off") ? 0 : 1;
@@ -1490,21 +1504,26 @@ public final class SetupActivity extends Activity implements SetupService.Listen
             if (key.equals("sharpness")) key = settings.sharpnessKey() == null ? "sharpness_fsr" : settings.sharpnessKey();
             String value = settings.get(key);
             detailTitle.setText(Strings.optionLabel(key));
-            detailText.setText(Strings.optionText(key));
-            detailDiagram.setVisibility(View.VISIBLE);
+            detailText.setText(key.equals("frame_gen") ? Strings.frameGenerationText(settings) : Strings.optionText(key));
+            detailDiagram.setVisibility(Diagram.height(key) > 0 ? View.VISIBLE : View.GONE);
             detailDiagram.show(key, settings, SettingsStore.secondaryDisplay(this));
             if (!Settings.option(key).tab.equals(Settings.CONTROLS)) fact(Strings.GPU_COST, new Widgets.Meter(this).set(cost(key, value)));
             switch (key) {
                 case "frame_rate":
-                    fact(Strings.WORKS_WITH, !value.equals("30") ? Strings.valueName("frame_gen", "off") + " frame generation" : "every option");
+                    fact(Strings.WORKS_WITH, value.equals("30") ? "Fixed frame generation" : value.equals("60") ? "Native or Adaptive Thor" : "Frame generation off");
                     break;
                 case "frame_gen":
                     fact(Strings.ADDED_LATENCY, Strings.addedLatency(key, value));
-                    fact(Strings.WORKS_WITH, "30 fps only");
+                    fact(Strings.WORKS_WITH, settings.qcomFrameGeneration() ? "AYN Thor · experimental" : "on".equals(value) ? "30 fps game · 60 Hz display" : "Every game frame rate");
+                    if (settings.frameGenerationEnabled()) fact("Output target", settings.generatedOutputHz() + " fps (up to display rate)");
+                    break;
+                case "frame_gen_target":
+                    fact(Strings.WORKS_WITH, "Adaptive Thor only");
+                    if (!settings.adaptiveFrameGeneration()) constraint = "Stored for the next Adaptive session";
                     break;
                 case "gpu_feed":
                     fact(Strings.WORKS_WITH, "Frame generation off");
-                    if ("on".equals(settings.get("frame_gen"))) constraint = Strings.LOCKED_FRAMEGEN;
+                    if (settings.frameGenerationEnabled()) constraint = Strings.LOCKED_FRAMEGEN;
                     break;
                 case "latency":
                     fact(Strings.ADDED_LATENCY, settings.latencyLocked() ? Strings.latencyConstraint(settings) : Strings.addedLatency(key, value));
@@ -1515,10 +1534,12 @@ public final class SetupActivity extends Activity implements SetupService.Listen
                     if (settings.sharpnessKey() == null) constraint = Strings.NEEDS_UPSCALER;
                     break;
                 case "console_mode":
-                    fact(Strings.GAME_RESOLUTION, value.equals("docked") ? "up to 1920 × 1080" : "up to 1280 × 720");
+                    fact(Strings.GAME_RESOLUTION, !settings.qcomFrameGeneration() && value.equals("docked") ? "up to 1920 × 1080" : "up to 1280 × 720");
+                    if (settings.qcomFrameGeneration()) constraint = "Handheld is required for Thor frame generation";
                     break;
                 case "native_hud":
-                    if (settings.get("console_mode").equals("docked") && value.equals("on")) constraint = "Docked mode uses the game's HUD";
+                    if (settings.qcomFrameGeneration()) constraint = "On for Thor frame generation · your choice is retained";
+                    else if (settings.get("console_mode").equals("docked") && value.equals("on")) constraint = "Docked mode uses the game's HUD";
                     break;
                 case "overlay": case "overlay_pos": {
                     LinearLayout chord = Widgets.row(this);

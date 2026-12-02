@@ -11,7 +11,7 @@ final class Strings {
     static final String SUBTITLE = "UNOFFICIAL ANDROID PORT";
     static final String LEGAL = "You must own the game. Your files stay on this device; nothing is uploaded.";
     /** The project's public home; one constant so the release can point it elsewhere. */
-    static final String PROJECT_URL = "https://github.com/AurelioB/totk-android";
+    static final String PROJECT_URL = "https://github.com/yaakovch/totk-android";
     /** The projects this one is built on: MacNativeGames by ly05010419, and kitcatkode's Android port of it. */
     static final String UPSTREAM_URL = "https://github.com/ly05010419/MacNativeGames";
     static final String ANDROID_PORT_URL = "https://github.com/kitcatkode/MacNativeGames";
@@ -86,7 +86,7 @@ final class Strings {
     static final String WHEN_STARTS = "when the game starts";
     static final String LOCKED_FRAMEGEN = "Set by frame generation";
     static String latencyConstraint(Settings settings) {
-        if ("on".equals(settings.get("frame_gen"))) return LOCKED_FRAMEGEN;
+        if (settings.frameGenerationEnabled()) return LOCKED_FRAMEGEN;
         switch (settings.get("frame_rate")) {
             case "30": return "Fixed for 30 fps";
             case "40": return "Fixed for 40 fps";
@@ -134,6 +134,7 @@ final class Strings {
         switch (key) {
             case "frame_rate": return "Frame rate";
             case "frame_gen": return "Frame generation";
+            case "frame_gen_target": return "Adaptive output target";
             case "render_res": return "Render resolution";
             case "latency": return "Latency";
             case "gpu_feed": return "Keep the GPU busy";
@@ -157,7 +158,8 @@ final class Strings {
     static String optionHint(String key) {
         switch (key) {
             case "frame_rate": return "Unlimited varies; best with a high-refresh screen, but may run hotter and use more battery.";
-            case "frame_gen": return "Shows an extra picture between two real ones";
+            case "frame_gen": return "Original interpolation or experimental Thor generation";
+            case "frame_gen_target": return "30–120 fps · adjust by one · adaptive mode only";
             case "render_res": return "Size of the 3D scene before upscaling";
             case "latency": return "Responsive · Balanced · Smoothest";
             case "gpu_feed": return "Feeds work earlier · more power and heat";
@@ -184,11 +186,19 @@ final class Strings {
                     + "on Snapdragon 7 Gen 4-class chips, it uses its own clock with fixed presentation timing and latency. "
                     + "40 fps is a middle ground: Smoothest on 120 Hz displays; on 60 Hz it is uneven. "
                     + "The app requests 120 Hz but cannot override your display settings. "
-                    + "40, 60 and Unlimited turn frame generation off. 60 fps doubles the work for the processor and GPU; busy areas may drop below it. "
+                    + "Changing the rate turns frame generation off if it needs another producer rate. Fixed multipliers use 30 fps; adaptive uses up to 60. "
+                    + "60 fps doubles the work for the processor and GPU; busy areas may drop below it. "
                     + "Unlimited lets the frame rate vary up to the game clock's 120 fps safety ceiling. It may run hotter and use more battery, "
                     + "and is best with a high-refresh screen. The app requests the display's highest supported refresh rate; Android may keep a lower mode.";
-            case "frame_gen": return "Draws an in-between picture from two real frames, so the screen updates 60 times a second while "
-                    + "the game itself runs at 30. Motion looks smoother; input feels about one frame later.";
+            case "frame_gen": return "1× turns generation off. Original 2× keeps the existing 30 → 60 interpolation. "
+                    + "Thor 2×, 3× and 4× aim for 60, 90 and 120 output fps with a 30 fps game cap. "
+                    + "Adaptive lets the game run up to 60 fps and fills available display slots toward your target. "
+                    + "Thor modes are experimental, use Qualcomm prediction, and require an AYN Thor with a compatible driver. "
+                    + "They request 120 Hz, use Handheld and Native HUD, and skip generated frames when the GPU or scene cannot support them. "
+                    + "Targets are ceilings, not guaranteed delivered rates. 90 fps is uneven on a 120 Hz panel.";
+            case "frame_gen_target": return "Choose any whole-number target from 30 to 120 fps for Adaptive. Real and generated frames share this ceiling. "
+                    + "Targets that do not divide the display refresh evenly have uneven cadence. The actual display and GPU can limit output. "
+                    + "This value is remembered in other modes.";
             case "render_res": return "The size the game draws its 3D scene at before it is enlarged to fill the screen. Smaller is faster "
                     + "and softer. Game default lets the game choose, as on the console.";
             case "latency": return "How many finished pictures may wait for the screen. Responsive shows each one as soon as possible; "
@@ -230,7 +240,16 @@ final class Strings {
     static String valueName(String key, String value) {
         switch (key) {
             case "frame_rate": return value.equals("unlimited") ? "Unlimited" : value + " fps";
-            case "frame_gen": return value.equals("on") ? "Interpolation" : "Off";
+            case "frame_gen":
+                switch (value) {
+                    case "on": return "2× Original";
+                    case "qcom2x": return "2× Thor";
+                    case "qcom3x": return "3× Thor";
+                    case "qcom4x": return "4× Thor";
+                    case "adaptive": return "Adaptive Thor";
+                    default: return "1× / Off";
+                }
+            case "frame_gen_target": return value + " fps";
             case "gpu_feed": return value.equals("on") ? "On" : "Off";
             case "render_res": return value.equals("game") ? "Game default" : value.replace("x", " × ");
             case "upscaler": return upscalerName(value);
@@ -243,6 +262,18 @@ final class Strings {
             case "rumble": return value.equals("0") ? "Off" : value + " %" + (Integer.parseInt(value) > 100 ? " (amplified)" : "");
             default: return value.isEmpty() ? value : Character.toUpperCase(value.charAt(0)) + value.substring(1);
         }
+    }
+    /** Selected-mode explanation stays short enough for the controller-friendly detail panel. */
+    static String frameGenerationText(Settings settings) {
+        if (!settings.frameGenerationEnabled()) return "Shows the game's real frames only. Original 2× retains the existing "
+                + "30 → 60 interpolation. Thor modes add experimental 2×, 3×, 4× and Adaptive generation.";
+        if (!settings.qcomFrameGeneration()) return "The original 30 → 60 interpolation adds one picture between real frames. "
+                + "Uses 60 Hz timing. The default presentation lead adds about 50 ms of image latency.";
+        String rate = settings.adaptiveFrameGeneration()
+                ? "Experimental Thor prediction toward " + settings.generatedOutputHz() + " fps from up to " + Math.min(60, settings.generatedOutputHz()) + " real fps. "
+                : "Experimental Thor prediction: 30 fps game cap, " + settings.generatedOutputHz() + " fps output target. "
+                    + (settings.generatedOutputHz() == 90 ? "90 fps is uneven at 120 Hz. " : "");
+        return rate + "Requests 120 Hz; uses Handheld + Native HUD. GPU and scene limits can reduce output. Target FPS is not guaranteed.";
     }
     static String upscalerName(String value) { return value.equals("fsr") ? "FSR 1" : value.equals("sgsr") ? "Snapdragon GSR" : "Off"; }
     static String languageName(String code) {
@@ -265,7 +296,9 @@ final class Strings {
     }
     /** Short value for the home screen summaries. */
     static String graphicsSummary(Settings s) {
-        String rate = s.get("frame_gen").equals("on") ? "30 → 60 generated" : valueName("frame_rate", s.get("frame_rate"));
+        String rate = s.adaptiveFrameGeneration() ? "adaptive → " + s.generatedOutputHz() + " fps target"
+                : s.frameGenerationEnabled() ? "30 → " + s.generatedOutputHz() + " fps target"
+                : valueName("frame_rate", s.get("frame_rate"));
         String res = s.get("render_res").equals("game") ? "game resolution" : s.get("render_res").replace("x", " × ");
         String up = s.get("upscaler").equals("off") ? "" : " · " + upscalerName(s.get("upscaler"));
         return presetName(s.preset()) + " · " + rate + " · " + res + up;
@@ -274,7 +307,7 @@ final class Strings {
         return valueName("buttons", s.get("buttons")) + " layout · " + languageName(s.get("game_language")) + " · audio " + s.get("audio_latency");
     }
     static String addedLatency(String key, String value) {
-        if (key.equals("frame_gen")) return value.equals("on") ? "≈ 33 ms" : "none";
+        if (key.equals("frame_gen")) return value.equals("off") ? "none" : value.equals("on") ? "≈ 50 ms (default lead)" : "variable · experimental";
         switch (value) { case "responsive": return "lowest"; case "balanced": return "low"; default: return "up to one more frame"; }
     }
 

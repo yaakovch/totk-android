@@ -10293,7 +10293,11 @@ enqueue:
             (fg_adaptive_stamp){stamp.sim_ns,stamp.anchor_ns,stamp.epoch,stamp.eligible},
             b->refresh_ns);
         g_adaptive_policy.display_anchor_ns=b->desired_ns;
-        unsigned planned=fg_adaptive_plan_outputs(&g_adaptive_plan,stamp.anchor_ns,b->refresh_ns,state);
+        unsigned requested_output=runtime_fps_adaptive_output_hz();
+        unsigned planned=fg_adaptive_plan_outputs_target(&g_adaptive_plan,stamp.anchor_ns,
+            b->refresh_ns,state,requested_output);
+        unsigned max_children=runtime_fps_adaptive_max_children();
+        if (planned>max_children) planned=max_children; /* Unused grants are forfeited. */
         g_adaptive_stats.refused[state]++;
         g_adaptive_stats.real++;
         if (!g_adaptive_stats.first_ns) g_adaptive_stats.first_ns=stamp.anchor_ns;
@@ -10301,7 +10305,15 @@ enqueue:
         pres_enqueue(i);
         if (adaptive_lease && planned && state==FG_ADAPTIVE_ACTIVE && vk_fg_qcom_active() && vk_fg_enabled()) {
             uint64_t target=fg_adaptive_first_slot(b->desired_ns,b->refresh_ns,host_now_ns());
-            for (unsigned n=0;n<planned && target;n++) {
+            uint64_t source_interval=g_adaptive_policy.current.anchor_ns-g_adaptive_policy.previous.anchor_ns;
+            for (unsigned n=0;n<planned && (target || requested_output);n++) {
+                if (requested_output) {
+                    target=fg_output_child_target(b->desired_ns,b->refresh_ns,source_interval,
+                        planned,n,host_now_ns());
+                    /* Expired attempts are forfeited. Do not slide them onto a
+                     * later slot or compress x2/x3 children at the interval's start. */
+                    if (!target) continue;
+                }
                 float phase;
                 if (!fg_adaptive_phase(&g_adaptive_policy,target,0,&phase)) {
                     g_adaptive_stats.refused[FG_ADAPTIVE_HORIZON]++; break;
@@ -10312,8 +10324,10 @@ enqueue:
                     unsigned bin=(unsigned)(phase*4); if (bin>3) bin=3;
                     g_adaptive_stats.phase[bin]++; g_adaptive_stats.generated++;
                 } else g_adaptive_stats.generator_refused++;
-                if (target>UINT64_MAX-b->refresh_ns) break;
-                target+=b->refresh_ns;
+                if (!requested_output) {
+                    if (target>UINT64_MAX-b->refresh_ns) break;
+                    target+=b->refresh_ns;
+                }
             }
         }
         if (g_adaptive_stats.real==300) {
