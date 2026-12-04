@@ -16,6 +16,10 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static int selected;
 static unsigned output_hz,real_cap_hz=60,max_children=4;
+/* Diagnostic observation only; retained across eligibility resets so a
+ * perpetually closed gate still produces a bounded explanation. */
+static uint64_t status_presents;
+static float status_step_seconds;
 /* TOTK_FG_ADAPTIVE_PIPE_SETTLE=1 (exact; default off): a pipeline-creation burst
  * holds adaptive generation for FPS_AUTO_PIPE_WINDOW_NS (1 s, re-extended by
  * each further creation in the burst window) instead of the 10 s settle that
@@ -289,6 +293,7 @@ void runtime_fps_adaptive_step(uint64_t now, float seconds) {
     int tracing = scene_tracing();
     scene_trace_batch tb; tb.n = 0;
     pthread_mutex_lock(&mu);
+    status_step_seconds=seconds;
     simulation_stats(now,seconds);
     uint64_t last = state.last_step_ns;
     /* An invalid/paused sample contributes no simulated time. The 40ms real
@@ -348,6 +353,17 @@ runtime_fps_adaptive_frame runtime_fps_adaptive_present(uint64_t now, uint64_t d
     state.frame.eligible = ready && state.clock && state.sample_valid &&
         !state.paused && !state.window_missing && now >= state.frame.anchor_ns &&
         now - state.frame.anchor_ns <= 250000000;
+    if (output_hz && (++status_presents==1 || status_presents%300==0)) {
+        uint64_t floor=state.scene.scene_draws/3;
+        if (floor<512) floor=512;
+        fg_status_logcat("[framegen-eligibility] presents=%llu reason=%s scene=%s eligible=%d scene_ready=%d world_seen=%u draws=%llu peak_draws=%llu floor=%llu clock_hz=%d sample_valid=%d consumed_step_ms=%.6f paused=%d window_missing=%d hold_remaining_ms=%.3f",
+            (unsigned long long)status_presents,scene_trace_eligibility(scene,now),
+            scene<5?scene_names[scene]:"unknown",state.frame.eligible,ready,state.scene.world_seen,
+            (unsigned long long)draws,(unsigned long long)state.scene.scene_draws,
+            (unsigned long long)floor,state.clock,state.sample_valid,status_step_seconds*1000.0,
+            state.paused,state.window_missing,state.scene.hold_until_ns>now ?
+                (state.scene.hold_until_ns-now)/1e6 : 0.0);
+    }
     if (tracing) {
         const char *reason = scene_trace_eligibility(scene, now);
         if (bumped_from) {
