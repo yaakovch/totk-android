@@ -9835,7 +9835,7 @@ static void pres_slot_exhaustion(uint64_t pair_real) {
 
 /* A producer-local receipt of an ACTUALLY sealed and queued child. Never read
  * mutable presenter slots after waiting or infer the child ticket from a global
- * last-submit counter. This default-off diagnostic changes issuance only; it
+ * last-submit counter. Fixed 4x serialization changes issuance only; it
  * grants no native completion, budget acceptance, or compositor ownership. */
 typedef struct {
     uint64_t ticket, source_ticket, frame, epoch, window_generation;
@@ -9847,16 +9847,15 @@ typedef enum {
     PRES_SIBLING_READY, PRES_SIBLING_MISSING, PRES_SIBLING_DEADLINE,
     PRES_SIBLING_STALE, PRES_SIBLING_WAIT_ERROR
 } pres_sibling_result;
-static int pres_sibling_diagnostic_selected(void) {
-#if defined(TOTK_FG_LAB_DIAG_SERIAL_SIBLINGS) && TOTK_FG_LAB_DIAG_SERIAL_SIBLINGS == 1
+/* The three-output QCOM path needs a completed prior round trip before the
+ * next sibling is issued on Thor. Keep the tested single/two-output and
+ * adaptive profiles unchanged; this adds no user-facing settings. */
+static int pres_sibling_serialization_selected(void) {
     const char *target=getenv("TOTK_FG_OUTPUT_HZ"), *cap=getenv("TOTK_FG_REAL_CAP_HZ");
     const char *slots=getenv("TOTK_FG_ADAPTIVE_SLOTS");
     return fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),getenv("TOTK_FRAMEGEN_ENGINE"),
         slots,target) && slots && !strcmp(slots,"0") && cap && !strcmp(cap,"30") &&
-        (!strcmp(target,"90") || !strcmp(target,"120"));
-#else
-    return 0;
-#endif
+        !strcmp(target,"120");
 }
 /* Called under the publication mutex only AFTER this exact child was queued.
  * Failed/copy-only/prepared jobs leave an empty receipt and forfeit siblings. */
@@ -9922,7 +9921,7 @@ static void pres_sibling_report(const pres_sibling_receipt *r, uint64_t frame,
     if (seen&bit) return;
     seen|=bit;
     uint64_t now=host_now_ns();
-    FG_STATUS_LOG("[framegen-sibling-diagnostic] TOTK_FG_LAB_DIAG_SERIAL_SIBLINGS=1 frame=%llu next-child=%u result=%u ticket=%llu source-ticket=%llu epoch=%llu deadline-ns=%llu now-ns=%llu waited-ns=%llu (0=ready 1=missing 2=deadline 3=stale 4=wait-error; issuance only)",
+    FG_STATUS_LOG("[framegen-sibling-serialization] requested=30-to-120 frame=%llu next-child=%u result=%u ticket=%llu source-ticket=%llu epoch=%llu deadline-ns=%llu now-ns=%llu waited-ns=%llu (0=ready 1=missing 2=deadline 3=stale 4=wait-error; issuance only, not output acceptance)",
         (unsigned long long)frame,next,(unsigned)result,(unsigned long long)r->ticket,
         (unsigned long long)r->source_ticket,(unsigned long long)r->epoch,
         (unsigned long long)r->timeline.deadline_ns,(unsigned long long)now,
@@ -10621,7 +10620,7 @@ enqueue:
             runtime_present_timeline_entry children[FG_OUTPUT_TIMELINE_CHILDREN];
             if (b->output_timeline)
                 planned=fg_output_timeline_children(&output_clock,&output_reservation,source_interval,planned,children);
-            int serial_siblings=b->output_timeline && pres_sibling_diagnostic_selected();
+            int serial_siblings=b->output_timeline && pres_sibling_serialization_selected();
             pres_sibling_receipt sibling={0};
             for (unsigned n=0;n<planned && (target || requested_output);n++) {
                 if (serial_siblings && n) {

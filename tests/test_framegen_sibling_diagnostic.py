@@ -1,7 +1,7 @@
-"""Compile the production child receipt/wait path with deterministic CPU clocks.
+"""Compile fixed-4x production child receipt/wait with deterministic CPU clocks.
 
 These fixtures prove exact-ticket ownership, bounded deadline/lifecycle handling,
-and diagnostic scope. They do not claim Vulkan/GL or device performance success.
+and profile scope. They do not claim Vulkan/GL or device performance success.
 """
 import os
 from pathlib import Path
@@ -37,9 +37,9 @@ class FramegenSiblingDiagnostic(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return result.stdout
 
-    def test_default_off_and_exact_fixed_profile_scope(self):
+    def test_only_exact_fixed4_profile_is_enabled_in_regular_and_old_diagnostic_builds(self):
         source = DRAW.read_text()
-        body = production_function(source, 'pres_sibling_diagnostic_selected')
+        body = production_function(source, 'pres_sibling_serialization_selected')
         for define in (None, '0', '1', '2', '-1'):
             with self.subTest(define=define):
                 self.assertIn('sibling scope: passed',
@@ -48,7 +48,7 @@ class FramegenSiblingDiagnostic(unittest.TestCase):
     def test_actual_receipt_and_bounded_wait_preserve_owned_jobs(self):
         source = DRAW.read_text()
         start = source.index('typedef struct {', source.index('/* A producer-local receipt'))
-        end = source.index('static int pres_sibling_diagnostic_selected', start)
+        end = source.index('static int pres_sibling_serialization_selected', start)
         types = source[start:end]
         functions = ''.join(production_function(source, name) for name in (
             'pres_sibling_capture', 'pres_sibling_current', 'pres_sibling_wait',
@@ -101,15 +101,11 @@ static void check(const char *mode,const char *engine,const char *slots,
     option("TOTK_FRAMEGEN",mode);option("TOTK_FRAMEGEN_ENGINE",engine);
     option("TOTK_FG_ADAPTIVE_SLOTS",slots);option("TOTK_FG_OUTPUT_HZ",target);
     option("TOTK_FG_REAL_CAP_HZ",cap);
-#if defined(TOTK_FG_LAB_DIAG_SERIAL_SIBLINGS) && TOTK_FG_LAB_DIAG_SERIAL_SIBLINGS == 1
-    assert(pres_sibling_diagnostic_selected()==selected);
-#else
-    (void)selected;assert(!pres_sibling_diagnostic_selected());
-#endif
+    assert(pres_sibling_serialization_selected()==selected);
 }
 int main(void) {
-    option("TOTK_FG_LAB_DIAG_SERIAL_SIBLINGS","1"); /* Env cannot enable a build diagnostic. */
-    check("adaptive","qcom","0","90","30",1);
+    option("TOTK_FG_LAB_DIAG_SERIAL_SIBLINGS","1"); /* Obsolete diagnostic cannot widen scope. */
+    check("adaptive","qcom","0","90","30",0);
     check("adaptive","qcom","0","120","30",1);
     check("adaptive","qcom","0","60","30",0);
     check("adaptive","qcom","0","120","60",0);
@@ -203,7 +199,7 @@ static int fixture_clock_nanosleep(clockid_t clock,int flags,const struct timesp
 }
 #define clock_nanosleep fixture_clock_nanosleep
 static void fixture_log(const char *format,...) {
-    assert(strstr(format,"TOTK_FG_LAB_DIAG_SERIAL_SIBLINGS=1"));logs++;
+    assert(strstr(format,"[framegen-sibling-serialization] requested=30-to-120"));logs++;
 }
 #define FG_STATUS_LOG(...) fixture_log(__VA_ARGS__)
 '''
