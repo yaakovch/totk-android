@@ -3,7 +3,7 @@
 #pragma once
 #include <stdint.h>
 typedef struct {
-    uint64_t sim_ns, anchor_ns, epoch;
+    uint64_t sim_ns, anchor_ns, epoch, present_id;
     int eligible;
 } runtime_fps_adaptive_frame;
 #ifdef GPU_VK
@@ -16,9 +16,16 @@ unsigned runtime_fps_adaptive_max_children(void);
 /* Adaptive chooses a whole physical interval compatible with the real cap.
  * The post-wait release limiter independently enforces it. Guest state is untouched. */
 unsigned runtime_fps_adaptive_acquire(uint64_t now, uint64_t refresh, unsigned guest);
-/* Called once by HLE before synchronous present, with fps_auto_scene inputs.
+/* Called once by HLE before synchronous present. New output profiles stage a
+ * unique present_id; they remain ineligible until that exact frame's renderer
+ * proves the scene/depth/UI/terminal chain. Legacy adaptive keeps fps_auto_scene.
  * now is observation time, not simulation phase; anchor_ns never changes here. */
 runtime_fps_adaptive_frame runtime_fps_adaptive_present(uint64_t now, uint64_t draws, int loading);
+/* Called after this real's extractor, before present_window. A false result is
+ * required for missing/inactive extraction too. The stamp must be captured
+ * before extraction: a lifecycle/history reset during it invalidates the proof.
+ * This is render-input evidence, not a universal gameplay-state decoder. */
+void runtime_fps_adaptive_render_inputs(runtime_fps_adaptive_frame stamp, uint64_t now, int valid);
 runtime_fps_adaptive_frame runtime_fps_adaptive_snapshot(void);
 /* HLE consumes the effective post-selector guest producer capture once before
  * runtime_frame_step_update publishes NEXT frame's nominal realtime step. */
@@ -44,6 +51,9 @@ static inline runtime_fps_adaptive_frame runtime_fps_adaptive_present(uint64_t n
 }
 static inline runtime_fps_adaptive_frame runtime_fps_adaptive_snapshot(void) {
     return (runtime_fps_adaptive_frame){0};
+}
+static inline void runtime_fps_adaptive_render_inputs(runtime_fps_adaptive_frame f, uint64_t n, int v) {
+    (void)f; (void)n; (void)v;
 }
 static inline void runtime_fps_adaptive_step(uint64_t n, float s) { (void)n; (void)s; }
 static inline void runtime_fps_adaptive_reset(void) {}

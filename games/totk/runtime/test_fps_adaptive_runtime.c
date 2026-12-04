@@ -44,7 +44,7 @@ static void child_ok(pid_t pid) {
 }
 static void same(runtime_fps_adaptive_frame a, runtime_fps_adaptive_frame b) {
     assert(a.sim_ns == b.sim_ns && a.anchor_ns == b.anchor_ns &&
-        a.epoch == b.epoch && a.eligible == b.eligible);
+        a.epoch == b.epoch && a.present_id == b.present_id && a.eligible == b.eligible);
 }
 /* Frozen pre-adaptive hybrid startup expectations. No new native UI, explicit
  * realtime, engine or 120Hz allowances may leak into exact hybrid selection. */
@@ -163,6 +163,137 @@ static void output_profiles(void) {
         child_ok(pid);
     }
 }
+static runtime_fps_adaptive_frame source_stage(uint64_t *now, uint64_t draws, int loading) {
+    *now += 33333333;
+    unsigned cap = runtime_fps_adaptive_real_cap_hz();
+    assert(runtime_fps_adaptive_acquire(*now - 1000000, 8333333, 2) == (120 + cap - 1) / cap);
+    runtime_fps_adaptive_step(*now, 1.0f / 30.0f);
+    runtime_fps_adaptive_frame f = runtime_fps_adaptive_present(*now + 100000, draws, loading);
+    assert(f.present_id && !f.eligible); /* No previous proof leaks through HLE staging. */
+    return f;
+}
+static runtime_fps_adaptive_frame source_frame(uint64_t *now, uint64_t draws, int loading, int proof) {
+    runtime_fps_adaptive_frame pending = source_stage(now, draws, loading);
+    runtime_fps_adaptive_render_inputs(pending, *now + 200000, proof);
+    runtime_fps_adaptive_frame f = runtime_fps_adaptive_snapshot();
+    assert(f.anchor_ns == pending.anchor_ns && f.sim_ns == pending.sim_ns);
+    return f;
+}
+static runtime_fps_adaptive_frame source_warm(uint64_t *now) {
+    runtime_fps_adaptive_frame f = {0};
+    for (unsigned i = 0; i < 320; i++) f = source_frame(now, 1034, 0, 1);
+    assert(f.eligible);
+    return f;
+}
+static void source_proof_case(void) {
+    uint64_t now = second;
+    /* High draw counts without a scene/depth/terminal proof never seed source
+     * readiness. This includes empty/title input and missing retained depth. */
+    for (unsigned i = 0; i < 320; i++) assert(!source_frame(&now, 12000, 0, 0).eligible);
+    uint64_t first_valid = now;
+    runtime_fps_adaptive_frame f = source_frame(&now, 1034, 0, 1);
+    assert(!f.eligible); /* The first real source still has the 10 second settle. */
+    uint64_t epoch = f.epoch;
+    for (unsigned i = 0; i < 299; i++) {
+        f = source_frame(&now, 1034, 0, 1);
+        assert(!f.eligible && f.epoch == epoch);
+    }
+    f = source_frame(&now, 1034, 0, 1);
+    /* 300 rounded 30Hz intervals are just below exactly ten seconds. */
+    if (!f.eligible) f = source_frame(&now, 1034, 0, 1);
+    assert(f.eligible && now - first_valid > 10 * second && f.epoch == epoch);
+    /* A prior expensive scene cannot impose a permanent /3 floor on a valid
+     * small interior. Counts are observation only in these explicit profiles. */
+    assert(source_frame(&now, 24000, 0, 1).eligible);
+    assert(source_frame(&now, 100, 0, 1).eligible);
+
+    runtime_fps_adaptive_frame stale = f;
+    runtime_fps_adaptive_frame pending = source_stage(&now, 1034, 0);
+    runtime_fps_adaptive_render_inputs(stale, now + 200000, 1);
+    assert(!runtime_fps_adaptive_snapshot().eligible);
+    runtime_fps_adaptive_frame wrong = pending;
+    wrong.anchor_ns++;
+    runtime_fps_adaptive_render_inputs(wrong, now + 200000, 1);
+    assert(!runtime_fps_adaptive_snapshot().eligible);
+    wrong = pending; wrong.sim_ns++;
+    runtime_fps_adaptive_render_inputs(wrong, now + 200000, 1);
+    assert(!runtime_fps_adaptive_snapshot().eligible);
+    runtime_fps_adaptive_render_inputs(pending, now + 200000, 1);
+    f = runtime_fps_adaptive_snapshot();
+    assert(f.eligible && f.anchor_ns == pending.anchor_ns && f.sim_ns == pending.sim_ns);
+    runtime_fps_adaptive_render_inputs(stale, now + 200001, 1);
+    same(f, runtime_fps_adaptive_snapshot()); /* Stale positive cannot change newer decision. */
+    runtime_fps_adaptive_render_inputs(pending, now + 200001, 0);
+    same(f, runtime_fps_adaptive_snapshot()); /* Proof is consumed once. */
+
+    pending = source_stage(&now, 12000, 0);
+    runtime_fps_adaptive_render_inputs(pending, now + 200000, 0);
+    f = runtime_fps_adaptive_snapshot();
+    assert(!f.eligible && f.epoch != pending.epoch && f.anchor_ns == pending.anchor_ns);
+    runtime_fps_adaptive_render_inputs(pending, now + 200001, 1);
+    same(f, runtime_fps_adaptive_snapshot()); /* A negative result cannot reopen. */
+    assert(source_frame(&now, 1034, 0, 1).eligible);
+
+    pending = source_stage(&now, 1034, 1);
+    assert(pending.epoch != f.epoch); /* Loading closes at HLE, before extraction. */
+    runtime_fps_adaptive_render_inputs(pending, now + 200000, 1);
+    assert(!runtime_fps_adaptive_snapshot().eligible);
+    for (unsigned i = 0; i < 299; i++) assert(!source_frame(&now, 1034, 0, 1).eligible);
+    f = source_warm(&now);
+
+    pending = source_stage(&now, 1034, 0);
+    runtime_fps_adaptive_reset(); /* Camera/history cut while extractor runs. */
+    runtime_fps_adaptive_render_inputs(pending, now + 200000, 1);
+    f = runtime_fps_adaptive_snapshot();
+    assert(!f.eligible && f.epoch != pending.epoch && !f.present_id);
+    assert(source_frame(&now, 1034, 0, 1).eligible);
+
+    pending = source_stage(&now, 1034, 0);
+    runtime_fps_adaptive_step(now + 1, .041f);
+    runtime_fps_adaptive_render_inputs(pending, now + 200000, 1);
+    assert(!runtime_fps_adaptive_snapshot().eligible);
+    assert(source_frame(&now, 1034, 0, 1).eligible);
+
+    pending = source_stage(&now, 1034, 0);
+    runtime_fps_adaptive_grace(now, second);
+    runtime_fps_adaptive_render_inputs(pending, now + 200000, 1);
+    assert(!runtime_fps_adaptive_snapshot().eligible);
+    for (unsigned i = 0; i < 20; i++) assert(!source_frame(&now, 1034, 0, 1).eligible);
+    f = source_warm(&now);
+    pending = source_stage(&now, 1034, 0);
+    for (unsigned i = 0; i < 8; i++) runtime_fps_adaptive_pipeline(now + i);
+    runtime_fps_adaptive_render_inputs(pending, now + 200000, 1);
+    assert(!runtime_fps_adaptive_snapshot().eligible);
+    for (unsigned i = 0; i < 299; i++) assert(!source_frame(&now, 1034, 0, 1).eligible);
+    f = source_warm(&now);
+
+    pending = source_stage(&now, 1034, 0);
+    runtime_fps_adaptive_lifecycle(-1, 1);
+    runtime_fps_adaptive_render_inputs(pending, now + 200000, 1);
+    assert(!runtime_fps_adaptive_snapshot().eligible);
+    assert(!source_frame(&now, 1034, 0, 1).eligible);
+    runtime_fps_adaptive_lifecycle(-1, 0);
+    f = source_warm(&now);
+    pending = source_stage(&now, 1034, 0);
+    assert(runtime_fps_adaptive_acquire(now + 1, 11111111, 2) == 2);
+    runtime_fps_adaptive_render_inputs(pending, now + 200000, 1);
+    assert(!runtime_fps_adaptive_snapshot().eligible); /* Unsupported physical clock. */
+}
+static void source_proof_profiles(void) {
+    const char *const targets[] = {"60", "90", "120", "120"};
+    for (unsigned i = 0; i < 4; i++) {
+        pid_t pid = fork();
+        if (!pid) {
+            baseline();
+            setenv("TOTK_FG_OUTPUT_HZ", targets[i], 1);
+            setenv("TOTK_FG_REAL_CAP_HZ", i == 3 ? "60" : "30", 1);
+            setenv("TOTK_FG_ADAPTIVE_SLOTS", "0", 1);
+            source_proof_case();
+            _exit(0);
+        }
+        child_ok(pid);
+    }
+}
 static runtime_fps_adaptive_frame frame(uint64_t *now, uint64_t dt, float seconds, uint64_t draws, int loading) {
     *now += dt;
     assert(runtime_fps_adaptive_acquire(*now - 1000000, refresh, 2) == 1);
@@ -192,6 +323,8 @@ static void accumulation(void) {
     }
     assert(f.eligible && f.sim_ns != raw_sum);
     runtime_fps_adaptive_frame saved = f;
+    runtime_fps_adaptive_render_inputs(saved, now + 100001, 0);
+    same(saved, runtime_fps_adaptive_snapshot()); /* New proof API cannot change legacy policy. */
     /* Readiness observation, even late, cannot move the immutable game anchor
      * or add raw elapsed time. No render-end/midpoint phase substitute. */
     f = runtime_fps_adaptive_present(now + 5000000, 4000, 0);
@@ -536,6 +669,7 @@ static void trace_passive(void) {
 int main(void) {
     gate_matrix();
     output_profiles();
+    source_proof_profiles();
     run(early_lifecycle);
     run(accumulation);
     run(resets);
@@ -547,6 +681,6 @@ int main(void) {
     run(pipe_settle_on_loading_unchanged);
     run(pipe_settle_on_extends);
     trace_passive();
-    puts("adaptive runtime: published-float accumulation, immutable guest anchors, epochs, scene readiness, physical interval1, frozen legacy gates, opt-in 1 s pipeline-burst settle and passive JOB_TRACE scene transitions passed");
+    puts("adaptive runtime: published-float accumulation, immutable guest anchors, epochs, scene readiness, physical interval1, frozen legacy gates, opt-in 1 s pipeline-burst settle, passive JOB_TRACE scene transitions, and per-present source proof for low-draw output profiles passed");
     return 0;
 }

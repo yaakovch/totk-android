@@ -3346,7 +3346,16 @@ void vk_fg_extract_end(void) {
     fg_extract_refresh(0);
 }
 void vk_fg_present_begin(const tex_t *t) {
-    if (fg_extract_requested_config()) vk_fg_extract_present(t);
+    /* Capture before extraction: its camera/history/lifecycle callbacks may
+     * invalidate this exact HLE present. Publish a negative result as well, so
+     * a missing texture, inactive probe or broken chain cannot reuse old proof. */
+    int source_proof=runtime_fps_adaptive_output_hz()!=0;
+    runtime_fps_adaptive_frame stamp={0};
+    if (source_proof) stamp=runtime_fps_adaptive_snapshot();
+    int requested=fg_extract_requested_config();
+    if (requested) vk_fg_extract_present(t);
+    if (source_proof) runtime_fps_adaptive_render_inputs(stamp,host_now_ns(),
+        requested && t && vk_fg_extract_active && FGX.probe_started && FGX.eligible);
 }
 void vk_fg_present_end(uint64_t fence) {
     if (!fg_extract_requested_config()) return;

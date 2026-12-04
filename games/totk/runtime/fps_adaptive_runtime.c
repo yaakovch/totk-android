@@ -33,7 +33,11 @@ static uint64_t pipe_settle_ns = FPS_AUTO_SCENE_SETTLE_NS;
 static struct {
     runtime_fps_adaptive_frame frame;
     fps_auto_scene scene;
-    uint64_t epoch, sim_ns, last_step_ns, last_acquire_ns;
+    uint64_t epoch, sim_ns, last_step_ns, last_acquire_ns, next_present_id;
+    struct {
+        uint64_t id, now, draws, bumped_from;
+        int loading;
+    } pending;
     double fraction_ns;
     int clock, sample_valid, scene_ready, window_missing, paused;
 } state = {.epoch = 1};
@@ -78,9 +82,10 @@ static struct {
     int have_present, eligible;
 } scene_trace;
 typedef struct { unsigned n; char line[2][512]; } scene_trace_batch;
-static const char *const scene_names[] = {"ready", "before-world", "loading", "low-draws", "settling"};
+enum { FPS_FG_SCENE_INPUTS = 5, FPS_FG_SCENE_COUNT };
+static const char *const scene_names[] = {"ready", "before-world", "loading", "low-draws", "settling", "source-missing"};
 static const char *const scene_reasons[] = {"scene-ready", "scene-before-world", "scene-loading",
-    "scene-low-draws", "scene-settling"};
+    "scene-low-draws", "scene-settling", "scene-source-missing"};
 static int scene_tracing(void) { return atomic_load_explicit(&scene_trace_on, memory_order_relaxed); }
 static uint64_t scene_trace_clock(void) {
     struct timespec t;
@@ -140,7 +145,7 @@ static const char *scene_trace_step_reason(uint64_t now, float seconds, uint64_t
 }
 /* Mirrors the eligibility conjunction in runtime_fps_adaptive_present, in order. */
 static const char *scene_trace_eligibility(unsigned scene, uint64_t now) {
-    return scene != FPS_SCENE_READY ? (scene < 5 ? scene_reasons[scene] : "scene-unknown") :
+    return scene != FPS_SCENE_READY ? (scene < FPS_FG_SCENE_COUNT ? scene_reasons[scene] : "scene-unknown") :
         !state.clock ? "clock" : !state.sample_valid ? "sample" : state.paused ? "paused" :
         state.window_missing ? "window-missing" : now < state.frame.anchor_ns ? "anchor-future" :
         now - state.frame.anchor_ns > 250000000 ? "anchor-stale" : "ready";
@@ -149,10 +154,11 @@ static void scene_trace_present(scene_trace_batch *b, const char *event, const c
         uint64_t now, uint64_t prev_epoch, unsigned scene, uint64_t draws, int loading) {
     uint64_t draw_floor = state.scene.scene_draws / 3;
     if (draw_floor < 512) draw_floor = 512;
+    if (output_hz) draw_floor = 0; /* Diagnostic only; proof policy has no draw gate. */
     long long age = (long long)now - (long long)state.frame.anchor_ns;
     scene_trace_add(b, event, reason, now, prev_epoch,
         " scene=%s draws=%llu loading=%d scene_draws=%llu floor=%llu world_seen=%u anchor_age_ns=%lld",
-        scene < 5 ? scene_names[scene] : "unknown", (unsigned long long)draws, loading,
+        scene < FPS_FG_SCENE_COUNT ? scene_names[scene] : "unknown", (unsigned long long)draws, loading,
         (unsigned long long)state.scene.scene_draws, (unsigned long long)draw_floor,
         state.scene.world_seen, age);
 }
@@ -241,6 +247,7 @@ static void reset_locked(void) {
     state.sim_ns = state.last_step_ns = 0;
     state.fraction_ns = 0;
     state.sample_valid = 0;
+    state.pending.id = 0;
     state.frame = (runtime_fps_adaptive_frame){.epoch = state.epoch};
 }
 void runtime_fps_adaptive_reset(void) {
@@ -328,20 +335,39 @@ void runtime_fps_adaptive_step(uint64_t now, float seconds) {
     state.fraction_ns = ns - (double)step_ns;
     state.last_step_ns = now;
     state.sample_valid = 1;
+    state.pending.id = 0;
     state.frame = (runtime_fps_adaptive_frame){.sim_ns = state.sim_ns,
         .anchor_ns = now, .epoch = state.epoch};
     pthread_mutex_unlock(&mu);
     scene_trace_flush(&tb);
 }
-runtime_fps_adaptive_frame runtime_fps_adaptive_present(uint64_t now, uint64_t draws, int loading) {
-    if (!runtime_fps_adaptive_selected()) return (runtime_fps_adaptive_frame){0};
-    int tracing = scene_tracing();
-    scene_trace_batch tb; tb.n = 0;
-    pthread_mutex_lock(&mu);
-    if (tracing) scene_trace.presents++;
-    unsigned scene = fps_auto_scene_observe(&state.scene, now, draws, loading);
+/* The selected output profiles have a stronger, per-frame source proof than
+ * fps_auto's draw-count heuristic. Do not change fps_auto or legacy adaptive:
+ * a valid low-draw interior must not be held forever, and a high-draw title must
+ * not become a source merely because an arbitrary draw threshold was crossed.
+ * Loading and first-source/pipeline/grace holds keep their existing duration. */
+static unsigned source_scene_observe(uint64_t now, uint64_t draws, int loading, int valid) {
+    fps_auto_scene *s = &state.scene;
+    if (!now || (s->last_ns && now < s->last_ns)) {
+        *s = (fps_auto_scene){.last_ns = now};
+        return FPS_SCENE_BEFORE_WORLD;
+    }
+    s->last_ns = now;
+    if (loading) {
+        fps_auto_scene_grace(s, now, FPS_AUTO_SCENE_SETTLE_NS);
+        return FPS_SCENE_LOADING;
+    }
+    if (!valid) return FPS_FG_SCENE_INPUTS;
+    if (!s->world_seen) {
+        s->world_seen = 1;
+        fps_auto_scene_grace(s, now, FPS_AUTO_SCENE_SETTLE_NS);
+    }
+    if (draws > s->scene_draws) s->scene_draws = draws; /* observation only */
+    return now < s->hold_until_ns ? FPS_SCENE_SETTLING : FPS_SCENE_READY;
+}
+static void present_finish_locked(unsigned scene, uint64_t now, uint64_t draws, int loading,
+        int source_proof, uint64_t bumped_from, int tracing, scene_trace_batch *tb) {
     int ready = scene == FPS_SCENE_READY;
-    uint64_t bumped_from = 0;
     if (state.scene_ready && !ready) {
         /* Scene eligibility is evidence, not a replacement phase clock. Keep
          * this real's immutable simulation/anchor, invalidate all old pairs. */
@@ -353,36 +379,95 @@ runtime_fps_adaptive_frame runtime_fps_adaptive_present(uint64_t now, uint64_t d
     state.frame.eligible = ready && state.clock && state.sample_valid &&
         !state.paused && !state.window_missing && now >= state.frame.anchor_ns &&
         now - state.frame.anchor_ns <= 250000000;
-    if (output_hz && (++status_presents==1 || status_presents%300==0)) {
-        uint64_t floor=state.scene.scene_draws/3;
-        if (floor<512) floor=512;
-        fg_status_logcat("[framegen-eligibility] presents=%llu reason=%s scene=%s eligible=%d scene_ready=%d world_seen=%u draws=%llu peak_draws=%llu floor=%llu clock_hz=%d sample_valid=%d consumed_step_ms=%.6f paused=%d window_missing=%d hold_remaining_ms=%.3f",
+    if (output_hz && (status_presents==1 || status_presents%300==0)) {
+        fg_status_logcat("[framegen-eligibility] presents=%llu reason=%s scene=%s eligible=%d scene_ready=%d source_seen=%u draws=%llu peak_draws=%llu draw_gate=0 policy=source-chain source_proof=%d present_id=%llu clock_hz=%d sample_valid=%d consumed_step_ms=%.6f paused=%d window_missing=%d hold_remaining_ms=%.3f",
             (unsigned long long)status_presents,scene_trace_eligibility(scene,now),
-            scene<5?scene_names[scene]:"unknown",state.frame.eligible,ready,state.scene.world_seen,
+            scene<FPS_FG_SCENE_COUNT?scene_names[scene]:"unknown",state.frame.eligible,ready,state.scene.world_seen,
             (unsigned long long)draws,(unsigned long long)state.scene.scene_draws,
-            (unsigned long long)floor,state.clock,state.sample_valid,status_step_seconds*1000.0,
+            source_proof,(unsigned long long)state.frame.present_id,
+            state.clock,state.sample_valid,status_step_seconds*1000.0,
             state.paused,state.window_missing,state.scene.hold_until_ns>now ?
                 (state.scene.hold_until_ns-now)/1e6 : 0.0);
     }
     if (tracing) {
         const char *reason = scene_trace_eligibility(scene, now);
         if (bumped_from) {
-            scene_trace.epoch_reason = scene_reasons[scene < 5 ? scene : 0];
-            scene_trace_present(&tb, "epoch", scene_trace.epoch_reason, now, bumped_from,
+            scene_trace.epoch_reason = scene_reasons[scene < FPS_FG_SCENE_COUNT ? scene : 0];
+            scene_trace_present(tb, "epoch", scene_trace.epoch_reason, now, bumped_from,
                 scene, draws, loading);
         }
         if (!scene_trace.have_present || scene_trace.eligible != state.frame.eligible ||
                 scene_trace.present_reason != reason)
-            scene_trace_present(&tb, state.frame.eligible ? "eligible" : "ineligible", reason, now,
+            scene_trace_present(tb, state.frame.eligible ? "eligible" : "ineligible", reason, now,
                 state.epoch, scene, draws, loading);
         scene_trace.have_present = 1;
         scene_trace.eligible = state.frame.eligible;
         scene_trace.present_reason = reason;
     }
+}
+runtime_fps_adaptive_frame runtime_fps_adaptive_present(uint64_t now, uint64_t draws, int loading) {
+    if (!runtime_fps_adaptive_selected()) return (runtime_fps_adaptive_frame){0};
+    int tracing = scene_tracing();
+    scene_trace_batch tb; tb.n = 0;
+    pthread_mutex_lock(&mu);
+    if (tracing) scene_trace.presents++;
+    if (output_hz) {
+        status_presents++;
+        if (++state.next_present_id == 0) state.next_present_id = 1;
+        state.pending.id = state.frame.present_id = state.next_present_id;
+        state.pending.now = now;
+        state.pending.draws = draws;
+        state.pending.loading = loading;
+        state.pending.bumped_from = 0;
+        /* No previous frame's proof may remain usable while this one is being
+         * checked. Keep scene_ready until finalization so a valid low-draw
+         * frame does not manufacture a false transition or renew the hold. */
+        state.frame.eligible = 0;
+        if (loading) {
+            fps_auto_scene_grace(&state.scene, now, FPS_AUTO_SCENE_SETTLE_NS);
+            if (state.scene_ready) {
+                state.pending.bumped_from = state.epoch;
+                if (++state.epoch == 0) state.epoch = 1;
+                state.frame.epoch = state.epoch;
+            }
+            state.scene_ready = 0;
+        }
+    } else {
+        unsigned scene = fps_auto_scene_observe(&state.scene, now, draws, loading);
+        present_finish_locked(scene, now, draws, loading, 0, 0, tracing, &tb);
+    }
     runtime_fps_adaptive_frame frame = state.frame;
     pthread_mutex_unlock(&mu);
     scene_trace_flush(&tb);
     return frame;
+}
+void runtime_fps_adaptive_render_inputs(runtime_fps_adaptive_frame stamp, uint64_t now, int valid) {
+    if (!runtime_fps_adaptive_selected() || !output_hz) return;
+    int tracing = scene_tracing();
+    scene_trace_batch tb; tb.n = 0;
+    pthread_mutex_lock(&mu);
+    /* The extractor and presenter are synchronous, but lifecycle/camera cuts
+     * may reset the epoch during extraction. Neither an old proof nor a second
+     * publication for the same frame can modify a newer decision. */
+    if (!state.pending.id || stamp.present_id != state.pending.id ||
+            stamp.present_id != state.frame.present_id || stamp.epoch != state.epoch ||
+            stamp.anchor_ns != state.frame.anchor_ns || stamp.sim_ns != state.frame.sim_ns) {
+        if (status_presents==1 || status_presents%300==0)
+            fg_status_logcat("[framegen-eligibility] presents=%llu reason=source-proof-stale eligible=%d proof_id=%llu current_id=%llu proof_epoch=%llu epoch=%llu; reset or unmatched present cannot authorize generation",
+                (unsigned long long)status_presents,state.frame.eligible,
+                (unsigned long long)stamp.present_id,(unsigned long long)state.frame.present_id,
+                (unsigned long long)stamp.epoch,(unsigned long long)state.epoch);
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    valid = valid && now >= state.pending.now;
+    unsigned scene = source_scene_observe(state.pending.now, state.pending.draws,
+        state.pending.loading, valid);
+    present_finish_locked(scene, now, state.pending.draws, state.pending.loading,
+        valid, state.pending.bumped_from, tracing, &tb);
+    state.pending.id = 0; /* A proof is consumed once, including a negative one. */
+    pthread_mutex_unlock(&mu);
+    scene_trace_flush(&tb);
 }
 runtime_fps_adaptive_frame runtime_fps_adaptive_snapshot(void) {
     if (!runtime_fps_adaptive_selected()) return (runtime_fps_adaptive_frame){0};
@@ -446,6 +531,10 @@ void runtime_fps_adaptive_grace(uint64_t now, uint64_t duration) {
         bumped = 1;
     }
     state.scene_ready = 0;
+    if (output_hz) {
+        state.pending.id = 0;
+        state.frame.present_id = 0;
+    }
     if (tracing) {
         uint64_t hold = state.scene.hold_until_ns, logged = scene_trace.hold_logged_ns;
         if (bumped)
