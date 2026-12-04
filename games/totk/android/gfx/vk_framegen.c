@@ -495,6 +495,26 @@ static int fg_adaptive_budget(void) {
 static int fg_adaptive_budget_selected(void) {
     return atomic_load_explicit(&fg_adaptive_budget_config,memory_order_relaxed)==1;
 }
+/* Fixed 4x keeps the strict full-current-actual completion contract. A short
+ * child/cooldown gap must not discard a still-measured incremental p90 and
+ * replace it with an unestimated once-per-30-real probe. Reuse the existing
+ * 32-interval estimator only for this admitted legacy output profile; prepared
+ * admission/configuration and all other profiles retain their existing policy.
+ * Called before fg_stats_mu; API admission is an atomic observation, not a wait. */
+static int fg_output_fixed4_budget(void) {
+    if (!vk_fg_adaptive() || atomic_load_explicit(&vk_fg_terminal_owned_active,memory_order_relaxed) ||
+            !runtime_android_output_timeline_active()) return 0;
+    const char *target=getenv("TOTK_FG_OUTPUT_HZ"), *cap=getenv("TOTK_FG_REAL_CAP_HZ");
+    const char *slots=getenv("TOTK_FG_ADAPTIVE_SLOTS");
+    if (!fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),getenv("TOTK_FRAMEGEN_ENGINE"),
+            slots,target) || !slots || strcmp(slots,"0") || !cap || strcmp(cap,"30") ||
+            strcmp(target,"120")) return 0;
+    static _Atomic int reported;
+    if (!atomic_exchange_explicit(&reported,1,memory_order_relaxed))
+        FG_STATUS_LOG("[framegen-output-budget] requested=30-to-120 admission=measured-window window=%u fresh-real-age=%u ceiling-ms=%.3f completion=full-current-actual; missing/expired history still probes, no pending cost is treated as zero",
+            (unsigned)FG_BUDGET_WINDOW,(unsigned)FG_BUDGET_MAX_AGE,FG_BUDGET_TARGET_MS);
+    return 1;
+}
 /* Consumer audit (vk_framegen.c): adaptive generation is QCOM extrapolation
  * only. Its compose (mode 5, framegen_qcom.frag) samples the AFME output and
  * UI layers; the output pass (mode 2) returns the replayed terminal before any
@@ -1350,7 +1370,7 @@ static void fg_dispatch_budget_observe(void) {
 static int fg_budget_reserve_work(void) {
     if (!vk_fg_interpolating() || F.budget_override) return 1;
     int lsfg=vk_fg_lsfg_active();
-    int stale=!lsfg && fg_adaptive_budget();
+    int stale=!lsfg && (fg_adaptive_budget() || fg_output_fixed4_budget());
     pthread_mutex_lock(&fg_stats_mu);
     uint64_t frame=F.budget_frame+1;
     int accepted=F.budget_reserved_frame==frame;
@@ -1376,7 +1396,7 @@ static int fg_budget_reserve_work(void) {
 static int fg_budget_pre_admit(void) {
     if (!vk_fg_interpolating() || F.budget_override) return 1;
     int lsfg=vk_fg_lsfg_active();
-    int stale=!lsfg && fg_adaptive_budget();
+    int stale=!lsfg && (fg_adaptive_budget() || fg_output_fixed4_budget());
     pthread_mutex_lock(&fg_stats_mu);
     uint64_t frame=F.budget_frame+1;
     if (F.budget_pre_frame != frame) {

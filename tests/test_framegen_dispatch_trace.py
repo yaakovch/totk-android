@@ -175,6 +175,8 @@ static int vk_fg_lsfg_active(void) { record("lsfg-active"); return 0; }
 static int vk_fg_adaptive(void) { record("adaptive"); return 1; }
 /* TOTK_FG_ADAPTIVE_BUDGET is off here; test_framegen_adaptive_budget.py owns it. */
 static int fg_adaptive_budget(void) { record("adaptive-budget"); return 0; }
+/* The isolated prepared/driver-order fixture has no Lab output API admission. */
+static int fg_output_fixed4_budget(void) { return 0; }
 static int adaptive_requested(void) { record("adaptive-requested"); return 1; }
 static int vk_fg_qcom_requested(void) { record("qcom-requested");return !is("qcom-not-requested"); }
 static int vk_fg_locked(void) { record("locked");return 0; }

@@ -69,6 +69,8 @@ static void logging(const char *format,...) {
 static int vk_fg_interpolating(void) { return 1; }
 static int vk_fg_lsfg_active(void) { return lsfg; }
 static int vk_fg_adaptive(void) { return adaptive; }
+/* This existing prepared-policy fixture has no admitted Android output API. */
+static int fg_output_fixed4_budget(void) { return 0; }
 static char *test_getenv(const char *name) {
     assert(!strcmp(name,"TOTK_FG_ADAPTIVE_BUDGET")); getenv_calls++; return (char *)env_value;
 }
