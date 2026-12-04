@@ -10059,7 +10059,8 @@ static void present_window(const tex_t *t, double period, const int crop[4]) {
         const char *e = getenv("TOTK_PRESENT_BUFFERS");
         int scene_fsr=vk_scene_scale_enabled() && vk_scene_scale_fsr();
         g_pres_active = (int)vk_present_slots_buffers(vk_fg_interpolating(),
-            vk_fg_locked() ? vk_fg_lead_refreshes() : 0,
+            (vk_fg_locked() || (vk_fg_adaptive() && runtime_fps_adaptive_output_hz())) ?
+                vk_fg_lead_refreshes() : 0,
             vk_present_buffer_count(e, getenv("TOTK_ACQUIRE_SLACK")),scene_fsr);
         if (g_pres_active != VK_PRESENT_SLOT_DEFAULT_BUFFERS)
             LOGV("window present: %d presenter buffers (default %d; guest texture count unchanged)",
