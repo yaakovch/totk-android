@@ -27,7 +27,7 @@ class AndroidNativeUiPolicy(unittest.TestCase):
         directory = Path(cls.temp.name)
         cls.source = (ROOT / 'games/totk/runtime/frontend_android.c').read_text()
         start = cls.source.index('static void android_native_ui_mode_policy(void) {')
-        end = cls.source.index('static int start_game(', start)
+        end = cls.source.index('\n}\n', start) + 3
         policy = cls.source[start:end]
         probe = directory / 'probe.c'
         probe.write_text('''#define _POSIX_C_SOURCE 200809L
@@ -109,8 +109,10 @@ static uint64_t display_nominal_period_ns=16666667,display_refresh_frame_ns;
 static display_pacer display_clock={.frame_ns=1000};
 static uint64_t lifecycle_now = 1000;
 static int adaptive_lifecycle_calls, adaptive_window, adaptive_paused;
+static int adaptive_slots_mode=1, output_timeline_mode;
 static uint64_t runtime_now_ns(void) { return ++lifecycle_now; }
-int runtime_android_adaptive_slots_active(void) { return 1; }
+int runtime_android_adaptive_slots_active(void) { return adaptive_slots_mode; }
+int runtime_android_output_timeline_active(void) { return output_timeline_mode; }
 static void adaptive_lifecycle(int window, int paused) {
     adaptive_lifecycle_calls++; adaptive_window=window; adaptive_paused=paused;
 }
@@ -139,30 +141,34 @@ int main(int argc, char **argv) {
     ANativeActivity activity = {0};
     ARect rect = {0, 0, 100, 100};
     if (argc != 2) return 2;
-    if (!strcmp(argv[1], "timeline-lifecycle")) {
+    if (!strcmp(argv[1], "timeline-lifecycle") || !strcmp(argv[1], "output-timeline-lifecycle")) {
+        output_timeline_mode=!strcmp(argv[1], "output-timeline-lifecycle");
+        adaptive_slots_mode=!output_timeline_mode;
+        uint64_t *epoch_ns=output_timeline_mode ? &output_timeline_epoch_ns : &adaptive_slots_epoch_ns;
+        uint64_t *inactive_epoch_ns=output_timeline_mode ? &adaptive_slots_epoch_ns : &output_timeline_epoch_ns;
         present_timeline_generation=7; present_timeline_snapshot.count=2;
         runtime_display_lock_observation published;
         present_timeline_window=1; present_timeline_paused=0;
         present_timeline_lifecycle(-1,1);
         int paused=present_timeline_generation==8 && !present_timeline_snapshot.count &&
             present_timeline_window==1 && present_timeline_paused==1 &&
-            adaptive_slots_epoch_ns==1001 && adaptive_lifecycle_calls==1 && adaptive_window==-1 && adaptive_paused==1 &&
+            *epoch_ns==1001 && !*inactive_epoch_ns && adaptive_lifecycle_calls==1 && adaptive_window==-1 && adaptive_paused==1 &&
             watch_paused==1 && runtime_android_display_lock_clock(&published,1000) && published.epoch==8;
         present_timeline_snapshot.count=2;
         present_timeline_lifecycle(0,-1);
         int destroyed=present_timeline_generation==9 && !present_timeline_snapshot.count &&
             !present_timeline_window && present_timeline_paused==1 &&
-            adaptive_slots_epoch_ns==1002 && adaptive_lifecycle_calls==2 && adaptive_window==0 && adaptive_paused==-1 &&
+            *epoch_ns==1002 && !*inactive_epoch_ns && adaptive_lifecycle_calls==2 && adaptive_window==0 && adaptive_paused==-1 &&
             watch_paused==1 && runtime_android_display_lock_clock(&published,1000) && published.epoch==9;
         present_timeline_lifecycle(1,0);
         int resumed=present_timeline_generation==10 && present_timeline_window==1 && !present_timeline_paused &&
-            adaptive_slots_epoch_ns==1003 && adaptive_lifecycle_calls==3 && adaptive_window==1 && adaptive_paused==0 &&
+            *epoch_ns==1003 && !*inactive_epoch_ns && adaptive_lifecycle_calls==3 && adaptive_window==1 && adaptive_paused==0 &&
             !watch_paused && runtime_android_display_lock_clock(&published,1000) && published.epoch==10;
         present_timeline_snapshot.count=2;
         present_timeline_lifecycle(-1,-1);
         printf("%d %d %d %d\\n",paused,destroyed,resumed,
             present_timeline_generation==11 && !present_timeline_snapshot.count &&
-            adaptive_slots_epoch_ns==1004 && adaptive_lifecycle_calls==4 && adaptive_window==-1 && adaptive_paused==-1 &&
+            *epoch_ns==1004 && !*inactive_epoch_ns && adaptive_lifecycle_calls==4 && adaptive_window==-1 && adaptive_paused==-1 &&
             runtime_android_display_lock_clock(&published,1000) && published.epoch==11);
         return 0;
     }
@@ -727,6 +733,9 @@ int main(void) {
 
     def test_timeline_lifecycle_invalidates_real_snapshot_and_preserves_other_facet(self):
         self.assertEqual(self.lifecycle('timeline-lifecycle'), (1, 1, 1, 1))
+
+    def test_output_timeline_lifecycle_invalidates_only_its_selected_epoch(self):
+        self.assertEqual(self.lifecycle('output-timeline-lifecycle'), (1, 1, 1, 1))
 
     def policy(self, handheld, ui, output=None, width=None, scene=None, aa=None):
         env = os.environ.copy()

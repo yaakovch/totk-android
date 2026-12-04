@@ -140,8 +140,8 @@ static struct {
         void (*query_result)(unsigned,unsigned,GLuint64 *);
     } a;
 } Q={.mu=PTHREAD_MUTEX_INITIALIZER,.policy_mu=PTHREAD_MUTEX_INITIALIZER};
-static char calls[16384],logs[131072];
-static size_t call_size,log_size;
+static char calls[16384],logs[131072],status_logs[16384];
+static size_t call_size,log_size,status_size;
 static const char *scenario;
 static uint64_t now;
 static unsigned active_calls,dup_calls,sync_calls;
@@ -151,12 +151,22 @@ static void record(const char *name) {
     assert(n>0 && (size_t)n<sizeof calls-call_size); call_size+=(size_t)n;
 }
 static void logging(const char *format,...) {
+    char line[8192];
     va_list args; va_start(args,format);
-    int n=vsnprintf(logs+log_size,sizeof logs-log_size,format,args); va_end(args);
-    assert(n>=0 && (size_t)n+1<sizeof logs-log_size); log_size+=(size_t)n;
-    logs[log_size++]='\n'; logs[log_size]=0;
+    int n=vsnprintf(line,sizeof line,format,args); va_end(args);
+    assert(n>=0 && (size_t)n<sizeof line);
+    /* Existing status logs run with trace off too. Keep the actual production
+     * logger macro, and compare that independent sink across both trace modes. */
+    int trace=!strncmp(line,"[adaptive-dispatch-",19);
+    char *buffer=trace ? logs : status_logs;
+    size_t *size=trace ? &log_size : &status_size;
+    size_t capacity=trace ? sizeof logs : sizeof status_logs;
+    assert((size_t)n+1<capacity-*size);
+    memcpy(buffer+*size,line,(size_t)n); *size+=(size_t)n;
+    buffer[(*size)++]='\n'; buffer[*size]=0;
 }
 #define LOGV(...) logging(__VA_ARGS__)
+#include "framegen_status_log.h"
 static uint64_t host_now_ns(void) { return now; }
 static uint64_t monotonic_ns(void) { return now+10; }
 static int vk_fg_enabled(void) { record("enabled"); return !is("framegen-disabled"); }
@@ -313,7 +323,7 @@ static void setup(const char *name,int trace,vk_fg_generation *g) {
     g->lease=5;g->cb=9;g->output.value=77;g->immutable_terminal=1;
     atomic_store(&fg_reset_requested,0);fg_generation_charge_frame=0;
     vk_fg_dispatch_trace_current=NULL;scenario=name;now=100;active_calls=dup_calls=sync_calls=0;
-    call_size=log_size=0;calls[0]=logs[0]=0;
+    call_size=log_size=status_size=0;calls[0]=logs[0]=status_logs[0]=0;
     if(is("generation-not-prepared")) atomic_store(&g->state,VK_FG_GENERATION_QUARANTINED);
     if(is("generation-canceled")) atomic_store(&g->canceled,1);
     if(is("reset-requested")) atomic_store(&fg_reset_requested,1);
@@ -366,8 +376,10 @@ static outcome run(const char *name,int trace) {
 }
 static void compare(const char *name,const char *reason) {
     outcome off=run(name,0);char expected_calls[sizeof calls];strcpy(expected_calls,calls);
+    char expected_status[sizeof status_logs];strcpy(expected_status,status_logs);
     assert(!log_size);
     outcome on=run(name,1);
+    assert(!strcmp(expected_status,status_logs));
 #define SAME(field) assert(off.field==on.field)
     SAME(result);SAME(state);SAME(canceled);SAME(pending_costs);SAME(pending_jobs);
     SAME(quarantine);SAME(prepared);SAME(pending);SAME(leased);SAME(ticket);SAME(lease);
@@ -501,7 +513,8 @@ class DispatchTrace(unittest.TestCase):
             'int vk_fg_qcom_active(', 'int observed_qcom_active(', 1)
         functions += '\n' + function(qcom, 'extrapolate_output')
         functions += '\n' + function(qcom, 'vk_fg_qcom_output_dispatch')
-        functions += '\n' + function(qcom, 'vk_fg_qcom_harvest')
+        functions += '\n' + '\n'.join(function(qcom, name) for name in (
+            'qcom_harvest_begin', 'qcom_harvest', 'vk_fg_qcom_harvest'))
         functions += '\n' + function(backend, 'vk_fg_generation_dispatch')
         functions += '\n' + function(backend, 'vk_fg_generation_seal')
         scratch = Path(os.environ.get('TMPDIR', ROOT / '.scratch'))

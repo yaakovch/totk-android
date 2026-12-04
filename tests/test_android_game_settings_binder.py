@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from android_game_settings_fixture import game_settings_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 JAVA = ROOT / 'games/totk/android/java/com/aure/totk'
@@ -157,6 +158,7 @@ public final class GameSettingsBinderProbe {
     interface Throwing{void run() throws Exception;}
     public static void main(String[] args) throws Exception {
         File dir=new File(args[1]);dir.mkdirs();
+        GameSettingsHostProc.prepare(dir);
         if(!args[0].equals("empty"))start(dir);
         Binder game=service();
         switch(args[0]) {
@@ -286,7 +288,7 @@ class GameSettingsBinderTests(unittest.TestCase):
         probe.write_text(PROBE)
         cls.classes = cls.work / 'classes'
         cls.command([javac, '--release', '17', '-d', cls.classes, *sources, probe,
-                     JAVA / 'GameSettings.java', JAVA / 'GameSettingsProtocol.java', JAVA / 'GameControlService.java',
+                     *game_settings_sources(JAVA, cls.work), JAVA / 'GameSettingsProtocol.java', JAVA / 'GameControlService.java',
                      JAVA / 'setup/RunningGameSettings.java'])
 
     @staticmethod

@@ -9,12 +9,14 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from android_game_settings_fixture import game_settings_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 JAVA = ROOT / 'games/totk/android/java/com/aure/totk'
 
 PROBE = r'''package com.aure.totk.setup;
 import com.aure.totk.GameSettings;
+import com.aure.totk.GameSettingsHostProc;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -25,6 +27,7 @@ public final class GameSettingsProbe {
     static void write(File dir, String env) throws IOException { Files.writeString(new File(dir, "settings.env").toPath(), env); }
     public static void main(String[] args) throws Exception {
         File dir = new File(args[1]); dir.mkdirs();
+        GameSettingsHostProc.prepare(dir);
         int pid = (int) ProcessHandle.current().pid();
         File snapshot = new File(dir, "state/game-settings");
         switch (args[0]) {
@@ -36,6 +39,7 @@ public final class GameSettingsProbe {
                 GameSettings.started(dir, pending);
                 GameSettings.Session live = GameSettings.current();
                 check(live != null && live.pid == pid && live.matches(A), "successful start did not publish captured settings");
+                check(live.id.startsWith(pid+":"+GameSettingsHostProc.START+":"), "Linux stat start field was misparsed");
                 write(dir, B);
                 check(GameSettings.capture(dir, pid) == null, "Activity recreation recaptured pending settings");
                 GameSettings.started(dir, null);
@@ -56,6 +60,20 @@ public final class GameSettingsProbe {
                 write(dir, B);
                 check(GameSettings.capture(dir, pid) == null && GameSettings.current() == null,
                         "later Activity guessed the settings that failed to capture at process start");
+                break;
+            }
+            case "stat-missing": case "stat-no-close": case "stat-short": case "stat-nonnumeric": {
+                write(dir,A);
+                if(args[0].equals("stat-missing")) Files.delete(GameSettingsHostProc.path());
+                else Files.writeString(GameSettingsHostProc.path(),
+                    args[0].equals("stat-no-close") ? pid+" missing-comm S 0" :
+                    args[0].equals("stat-short") ? pid+" (name) S 0" :
+                    pid+" (name) S"+" 0".repeat(18)+" invalid 0");
+                try { GameSettings.capture(dir,pid); throw new AssertionError("invalid process identity accepted"); }
+                catch(IOException expected) {}
+                check(GameSettings.current()==null && !snapshot.exists(),"invalid identity published a session");
+                GameSettingsHostProc.valid();
+                check(GameSettings.capture(dir,pid)==null,"failed capture retried a later identity");
                 break;
             }
             case "identity": {
@@ -125,7 +143,8 @@ class GameSettingsTests(unittest.TestCase):
         probe = cls.work / 'GameSettingsProbe.java'
         probe.write_text(PROBE)
         cls.classes = cls.work / 'classes'
-        cls.command([javac, '--release', '17', '-d', cls.classes, probe, JAVA / 'GameSettings.java', JAVA / 'setup/Settings.java'])
+        cls.command([javac, '--release', '17', '-d', cls.classes, probe,
+                     *game_settings_sources(JAVA, cls.work), JAVA / 'setup/Settings.java'])
 
     @staticmethod
     def command(args):
@@ -151,6 +170,11 @@ class GameSettingsTests(unittest.TestCase):
 
     def test_stale_process_and_unrecognized_snapshot_require_restart(self):
         self.probe('identity')
+
+    def test_missing_or_malformed_proc_identity_cannot_publish_a_session(self):
+        for mode in ('stat-missing', 'stat-no-close', 'stat-short', 'stat-nonnumeric'):
+            with self.subTest(mode=mode):
+                self.probe(mode)
 
     def test_effective_profile_changes_require_restart_but_inactive_choices_do_not(self):
         self.probe('effective')

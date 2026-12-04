@@ -86,7 +86,7 @@ class SetupActivity extends Activity {
     boolean ui=true, started, pendingAsked, closingGame, runningGame, gameHoldOpening, gameHoldFailed;
     Object updater; Runnable blockedAction; String gameError;
     Intent intent; Screen screen=Screen.ABOUT;
-    int prompts, downloads, closes;
+    int prompts, downloads, closes, settingsRefreshes;
     Intent getIntent(){return intent;} void setIntent(Intent value){intent=value;}
     String pendingUpdate(){return "1.0.2";}
     void replace(Screen value){screen=value;}
@@ -97,6 +97,7 @@ class SetupActivity extends Activity {
     void showUi(){ui=true; screen=Screen.HOME;}
     void render(){} void startUi(){}
     void updateGameHold() {} // Covered independently by the setup control/lifecycle fixture.
+    void refreshGameSettings() { settingsRefreshes++; } // Binder query has no update-authorization authority.
 '''
 AUTH_TEST = r'''
     static void require(boolean condition,String why){if(!condition)throw new AssertionError(why);}
@@ -105,6 +106,7 @@ AUTH_TEST = r'''
             SetupActivity a=new SetupActivity();a.runningGame=running;
             Intent external=new Intent().putExtra(EXTRA_UPDATE,true).putExtra(EXTRA_UPDATE_AUTH,"forged");
             if(initial){a.intent=external;a.onStart();}else{a.started=true;a.onNewIntent(external);}
+            require(a.settingsRefreshes==(initial?1:0),"settings query lifecycle changed");
             require(a.prompts==1 && a.closes==0 && a.downloads==0,"external initial="+initial+" running="+running+" acted without choice");
             a.startAppUpdate();
             require(a.downloads==1 && a.closes==(running?1:0),"user choice stopped working");
@@ -116,6 +118,7 @@ AUTH_TEST = r'''
             String token=initial?UpdateAuthorization.issue():grant;
             Intent internal=new Intent().putExtra(EXTRA_UPDATE,true).putExtra(EXTRA_UPDATE_AUTH,token);
             if(initial){a.intent=internal;a.onStart();}else{a.started=true;a.onNewIntent(internal);}
+            require(a.settingsRefreshes==(initial?1:0),"authorized update bypassed settings lifecycle");
             require(a.prompts==0 && a.downloads==1 && a.closes==1,"authorized choice lost");
             a.onNewIntent(new Intent().putExtra(EXTRA_UPDATE,true).putExtra(EXTRA_UPDATE_AUTH,token));
             require(a.prompts==1 && a.downloads==1,"replayed authorization accepted");

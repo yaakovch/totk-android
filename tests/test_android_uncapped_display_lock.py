@@ -245,9 +245,11 @@ int main(int argc, char **argv) {
             strings = (menu.parent / 'Strings.java').read_text()
             label = strings[strings.index('    static String latencyConstraint('):
                             strings.index('    static final String NEEDS_UPSCALER')]
+            label += strings[strings.index('    static String optionLabel('):
+                             strings.index('    /** Short value for the home screen summaries. */')]
             labels.write_text('package com.aure.totk.setup;\nfinal class Strings {\n'
                               'static final String LOCKED_FRAMEGEN = "Set by frame generation";\n' + label + '}\n')
-            subprocess.run([javac, '--release', '17', '-d', directory, str(menu),
+            subprocess.run([javac, '--release', '17', '-encoding', 'UTF-8', '-d', directory, str(menu),
                             str(ROOT / 'games/totk/tests/settings/SettingsProbe.java'), str(labels)],
                            check=True, capture_output=True, text=True, timeout=30)
             generated = subprocess.run([java, '-cp', directory, 'com.aure.totk.setup.SettingsProbe'],
