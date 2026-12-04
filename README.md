@@ -9,10 +9,13 @@ combined output target together, so separate switches cannot conflict. The Thor 
 existing Qualcomm generator with bounded output and real-frame pacing policies.
 
 Read [the feature and installation guide](docs/thor-frame-generation.md) and
+[the device validation record](docs/fg-lab-validation.md), with
 [reproducible build instructions](docs/fg-lab-build.md). Lab APKs use the separate
 package `com.aure.totk.test` and the label **TotK FG Lab** so the original app can
 remain installed. The new modes are experimental; host tests and an APK build do
 not prove sustained 120 FPS or visual quality on a Thor.
+
+![fg.2 Frame output menu: Adaptive 120, separate real/output facts, and verified Resume](docs/images/fg-lab-frame-output-fg2.png)
 
 Upstream: [AurelioB/totk-android](https://github.com/AurelioB/totk-android).
 The upstream documentation below describes the original application and its

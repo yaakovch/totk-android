@@ -12,6 +12,11 @@ Open **Graphics → Performance → Frame output**. This one control owns both t
 game-frame policy and the generation policy. There is no separate frame-rate
 switch that can accidentally disable the selected generation mode.
 
+![Frame output set to Adaptive 120 with the matching live session's Resume action](images/fg-lab-frame-output-fg2.png)
+
+Captured on the Thor in fg.2. The system FPS badge in this settings screenshot
+measures the menu's own redraws. Gameplay measurements are recorded separately.
+
 | Menu choice | Real game-frame ceiling | Generated-frame ceiling | Output target |
 | --- | --- | --- | --- |
 | **Native 30 fps / Native 40 fps / Native 60 fps / Native unlimited** | The rate named in the profile | None | Real game frames only |
@@ -33,6 +38,11 @@ generated frames plus the real one. A game delivering 28 real fps in fixed 4×
 mode therefore has a ceiling of 112 output fps, with actual output potentially
 lower. Adaptive can vary its count toward the chosen target instead of keeping
 a fixed multiplier.
+
+Generated images do not add game-simulation or input-response updates. A fixed
+30 → 120 profile still runs the game at up to 30 real fps. Adaptive 120 allows up
+to 60 real fps and adds images toward the output target, which makes it the
+better first trial when the device has enough capacity for the higher real rate.
 
 The generation modes are off by default. The original Smooth preset still
 selects the original 30 → 60 interpolation with its existing timing and settings.
@@ -143,12 +153,28 @@ installed; the lab APK is not an update for its package.
 3. If you want an existing save, export it through the original app's Saves
    menu and import the exported copy into the lab. Keep that export as a backup.
 4. Set the Thor's main display to 120 Hz using its normal system controls.
-5. Select **120 fps · Thor 4×** if you want a 30 fps game with a 120 fps output target,
-   or **Adaptive → target fps**, target **120**, if you want the real game to vary up to
-   60 fps. Compare against **Native 30 fps** and **60 fps · Original 2×** in the same scene.
+5. Start with **Adaptive → 120 fps** for a real game rate up to 60 fps, or
+   **60 fps · Thor 2×** for a 30 fps game. Device checks confirmed output above
+   60 fps with Adaptive 120, approximately 60 fps with Thor 2×, and approximately
+   90 fps with Adaptive 90. Fixed 3× and 4× need more GPU headroom and remain
+   more variable. A lower render resolution can help 4×, but does not guarantee
+   120 fps. Compare profiles in the same scene and see the
+   [validation record](fg-lab-validation.md) for exact builds, measured cadence
+   and remaining limitations.
 6. The new modes use **Handheld** and **Native HUD On** while active. The screen
    settings show these effective values; your previous choices return when you
    leave the experiment. The GPU feed option is inactive during generation.
+
+The final regular APK's recorded cave comparison favored **Adaptive 120**:
+about **113.8 framework presentations/s** at Game default resolution, versus
+about **58.5/s** for fixed 4× even with the lower **960×540** render setting.
+Fixed 3× averaged approximately **86.9/s** at 960×540 in its separate cave check.
+After restoring Adaptive 120, a repeat cave check measured approximately
+**104–107/s**; performance varies between launches as well as scenes.
+Fixed 4× reached approximately 114–116/s in the lighter title screen; that result
+does not describe gameplay. A higher multiplier therefore does not necessarily
+produce a higher delivered rate. See the validation record for sample durations,
+frame counts and the distinction between framework timestamps and panel scanout.
 
 For an initial performance comparison, use the same render resolution and the
 same save/scene in each arm. If real FPS falls or the picture develops artifacts,
@@ -185,6 +211,8 @@ TOTK_ACQUIRE_CLOCK=0
 TOTK_PACE=0
 TOTK_ASYNC_REPLAY=0
 TOTK_FG_ADAPTIVE_SLOTS=0
+TOTK_FG_ASYNC_RETIRE=on
+TOTK_FG_ADAPTIVE_BACKPRESSURE=request
 TOTK_FRAME_RATE_HINT=1
 TOTK_FRAME_RATE_HINT_HZ=120
 TOTK_OPERATION_MODE=handheld
@@ -203,6 +231,54 @@ The configured cap of 30 with target 60/90/120 identifies the fixed multiplier
 profiles and limits children to one/two/three respectively. Adaptive uses a
 configured cap of 60 even when a low output target reduces its effective cap.
 
+Selected Thor output profiles use Android API 33's copied Choreographer timeline
+entries: the real reservation and each generated child retain an actual
+expected-present time, deadline and vsync ID. Reserving and enqueuing a new real
+frame share the publication lock. Child phases come from that immutable display
+anchor; simulation timestamps and already queued targets do not move.
+
+Fixed Thor 3× and 4× reserve two physical refreshes of preparation time instead
+of the one-refresh default used by Thor 2× and Adaptive. This gives sibling GPU
+work an additional approximately 8.4 ms on the tested 120 Hz Thor. It also raises
+the bounded image allocation from seven to eight buffers (one additional buffer
+when FSR is active), while the asynchronous transaction limit stays at two. An
+explicit developer `TOTK_FRAMEGEN_LEAD_REFRESHES` value retains precedence.
+This changes only new reservations, not an existing output's target or deadline.
+
+Fixed Thor 4× also serializes sibling issuance: before recording the second or
+third generated image, it waits for the previous image's exact submitted GPU
+ticket. That receipt is copied only after the image has been queued. Waiting is
+bounded by the previous image's original API deadline and checks the source
+epoch, window and display clock again. A missing, late or stale receipt forfeits
+the remaining siblings; ordinary ownership and retirement still apply to work
+already submitted. This avoids overlapping sibling work that repeatedly caused
+a missing native GPU timestamp in the earlier device tests. It does not change
+Thor 2×, Thor 3× or Adaptive, and does not change render resolution automatically.
+
+Transactions keep Android's automatic timestamps and attach the selected frame
+timeline immediately before publication. The desired-time setter is omitted,
+including for real-only fallback. A missing, stale or expired API clock allows
+automatic real presentation and grants no generated work. Generated jobs must
+still pass source, GPU, epoch, window, order and deadline checks. The existing
+two-context asynchronous retirement limit remains in force.
+
+A generated GPU job can finish before its sibling costs and the interval's seal
+are available. A read-only completion probe now distinguishes that pending state
+from an invalid or over-budget result. It keeps the job and its source references
+until the exact interval is complete or the original API deadline expires.
+Publication still requires the existing measured total GPU-budget acceptance;
+unfinished work is never treated as zero cost.
+
+The fixed 4× pre-admission check can reuse a measured incremental GPU-cost
+estimate within the existing 32-real-frame history window, alongside a fresh
+real-frame estimate. Previously, a short generation gap discarded that measured
+cost after four frames and reduced recovery to one unestimated probe per 30 real
+frames. Reusing the recent measurement retains the same 30 ms predicted ceiling.
+It does not authorize presentation: every generated image must still pass the
+full current interval's actual GPU-cost check, including all sibling work. Missing,
+invalid or over-budget current costs remain refusals. This policy applies only
+to the admitted fixed 4× profile; other profiles retain their existing admission.
+
 With neither new selector present, upstream's existing adaptive behavior is
 retained. Setting either new selector requires explicit
 `TOTK_FG_ADAPTIVE_SLOTS=0`. The ordinary off, locked, hybrid and original
@@ -218,8 +294,10 @@ Host tests exercise settings migration, all 91 target values, invalid input,
 real-frame caps, fractional counting, bounded child slots, strict release timing,
 mode transitions and the preserved hardware/LSFG refusal gates.
 
-These are synthetic host policy and packaging checks. A successful ARM64 Android
-build is additional evidence that the implementation compiles and packages; it
-does not establish Qualcomm driver execution, gameplay stability, image quality,
-input latency, power use or sustained 120 FPS on the Thor. Device results must be
-recorded separately with the exact APK checksum and source commit.
+The host policy checks use controlled inputs. Separate live device checks use the
+installed ARM64 APK on the Thor, its existing game/save, Android presentation
+fences and app handoff counters. The [validation record](fg-lab-validation.md)
+identifies the exact APK checksum and source commit for each result. A short
+scene test does not establish whole-game stability, motion quality, input latency,
+power use or sustained 120 FPS. Framework present fences also do not constitute
+an optical measurement of the panel's physical scanout.
