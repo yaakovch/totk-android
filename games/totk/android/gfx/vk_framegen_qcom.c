@@ -745,7 +745,11 @@ static int extrapolate_output(unsigned previous,unsigned index,unsigned output_s
     pthread_mutex_unlock(&Q.mu);
     return 1;
 fail:
-    if (cost_started) fg_qcom_job_quarantine(&s->job);
+    if (cost_started) {
+        fg_qcom_job_quarantine(&s->job);
+        FG_STATUS_LOG("[framegen-qcom-quarantine] frame=%llu output=%u phase=%.8g reason=post-dispatch-handoff-failed permanent-refused=%d; source/output leases retained",
+            (unsigned long long)frame,output_slot,(double)phase,fg_qcom_refused(&refused));
+    }
     if (prepared && cost_started) fg_dispatch_trace_event(trace,"guard","qcom-failure","post-dispatch-quarantined");
     if (cost_started) { vk_fg_qcom_cost_end(frame,0,0); atomic_fetch_sub_explicit(&Q.pending_costs,1,memory_order_release); }
     if (own_output && s->input_monitor>=0) { close(s->input_monitor); s->input_monitor=-1; }
@@ -792,6 +796,9 @@ void vk_fg_qcom_harvest(void) {
             if (timed_out && !s->bad) {
                 s->bad=1; Q.timeout++; Q.missing++; failure(FG_QCOM_TIMING);
                 atomic_fetch_add_explicit(&Q.quarantined,1,memory_order_release);
+                FG_STATUS_LOG("[framegen-qcom-timeout] frame=%llu output=%u elapsed_ms=%.3f native-fence-ready=%d timer-available=%u disjoint=%d; timing invalidated, output/source ownership retained until native fence retirement",
+                    (unsigned long long)s->frame,i,(host_now_ns()-s->started)/1e6,
+                    ready,available,s->disjoint);
                 frame[count]=s->frame; ms[count]=0; valid[count++]=0;
                 fg_dispatch_trace_event(&s->trace,"guard","qcom-harvest","afme-harvest-timeout");
             }

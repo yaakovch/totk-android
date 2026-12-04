@@ -344,7 +344,7 @@ static void fg_writer_stats(void);
 
 static void fg_suspend(const char *reason) {
     if (!atomic_exchange_explicit(&fg_suspended, 1, memory_order_relaxed))
-        LOGV("framegen suspended: %s (real frames remain unchanged)", reason);
+        FG_STATUS_LOG("framegen suspended: %s (real frames remain unchanged)", reason);
 }
 /* Walking-owned, DIAG-only: at most two rejected pairs per 300-real window.
    Coefficients are reported directly; p[2]/p[6] cannot distinguish temporal
@@ -1046,7 +1046,13 @@ static int fg_init(void) {
 static int fg_timestamp(unsigned query, double *ms) {
     uint64_t t[2];
     VkResult r = vkGetQueryPoolResults(V.dev, F.queries, query, 2, sizeof t, t, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
-    if (r != VK_SUCCESS) { fg_suspend("GPU timestamps unavailable after completion fence"); return 0; }
+    if (r != VK_SUCCESS) {
+        if (!atomic_load_explicit(&fg_suspended,memory_order_relaxed))
+            FG_STATUS_LOG("[framegen-timestamp-refusal] query=%u kind=%s vk_result=%d; nonblocking timestamp lookup after covering completion, no missing-time fallback",
+                query,query<FG_SOURCES*2 ? "source-capture":
+                    query<(FG_SOURCES+FG_OUTPUTS)*2 ? "generated-output":"source-stage",(int)r);
+        fg_suspend("GPU timestamps unavailable after completion fence"); return 0;
+    }
     uint64_t mask = V.timestamp_bits >= 64 ? UINT64_MAX : (UINT64_C(1) << V.timestamp_bits)-1;
     *ms = (double)((t[1]-t[0]) & mask) * V.props.limits.timestampPeriod / 1e6;
     return 1;
