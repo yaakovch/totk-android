@@ -325,7 +325,9 @@ final class Strings {
                 ? "Lets the game run up to " + Math.min(60, settings.generatedOutputHz()) + " real fps, then adds generated frames toward " + settings.generatedOutputHz() + " total fps. "
                 : "Caps the game at 30 real fps and adds up to " + (settings.generatedOutputHz() - 30) + " generated fps toward " + settings.generatedOutputHz() + " total fps. "
                     + (settings.generatedOutputHz() == 90 ? "90 fps is uneven at 120 Hz. " : "");
-        return rate + "Thor generation is experimental. Requests 120 Hz; uses Handheld + Native HUD. GPU and scene limits can reduce output.";
+        String headroom = settings.get("frame_gen").equals("qcom4x")
+                ? "4× is demanding; try a lower render resolution if output drops. " : "";
+        return rate + headroom + "Thor generation is experimental. Requests 120 Hz; uses Handheld + Native HUD. GPU and scene limits can reduce output.";
     }
     static String upscalerName(String value) { return value.equals("fsr") ? "FSR 1" : value.equals("sgsr") ? "Snapdragon GSR" : "Off"; }
     static String languageName(String code) {
