@@ -130,6 +130,46 @@ int main(void) {
                                   (('android/log.h', stub),))
         self.assertIn('scoped Android status logging passed', output)
 
+    def test_mirrored_counters_are_evaluated_once(self):
+        probe = r'''
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+static char file_line[2048],cat_line[2048];
+static unsigned file_calls,cat_calls;
+static void file_log(const char *format,...) {
+    va_list args; va_start(args,format);
+    vsnprintf(file_line,sizeof file_line,format,args); va_end(args);
+    file_calls++;
+}
+#define LOGV(...) file_log(__VA_ARGS__)
+#include "framegen_status_log.h"
+int __android_log_write(int priority,const char *tag,const char *line) {
+    assert(priority==ANDROID_LOG_INFO && !strcmp(tag,"TotkFG"));
+    snprintf(cat_line,sizeof cat_line,"%s",line); cat_calls++;
+    return 0;
+}
+int main(void) {
+    setenv("TOTK_FRAMEGEN","adaptive",1);
+    setenv("TOTK_FG_OUTPUT_HZ","120",1);
+    _Atomic unsigned shown=90,missed=12;
+    FG_STATUS_LOG("shown=%u missed=%u",atomic_exchange(&shown,0),atomic_exchange(&missed,0));
+    assert(file_calls==1 && cat_calls==1 && !shown && !missed);
+    assert(!strcmp(file_line,"shown=90 missed=12") && !strcmp(cat_line,file_line));
+    unsetenv("TOTK_FG_OUTPUT_HZ");
+    shown=30;
+    FG_STATUS_LOG("shown=%u",atomic_exchange(&shown,0));
+    assert(file_calls==2 && cat_calls==1 && !shown && !strcmp(file_line,"shown=30"));
+    puts("single-evaluation mirrored counters passed");
+}
+'''
+        stub = '#define ANDROID_LOG_INFO 4\nint __android_log_write(int,const char *,const char *);\n'
+        output = self.compile_run(probe, ('-D__ANDROID__', '-DTOTK_ANDROID_APP'),
+                                  (('android/log.h', stub),))
+        self.assertIn('single-evaluation mirrored counters passed', output)
+
 
 if __name__ == '__main__':
     unittest.main()

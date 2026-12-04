@@ -7030,6 +7030,7 @@ static unsigned char g_pres_qcom[NPRES]; /* immutable generated-picture provenan
 static unsigned char g_pres_lsfg[NPRES]; /* separate from current engine activation */
 static int g_pres_trace; /* initialized before the presenter thread starts */
 static int g_fg_job_trace; /* logging only; default off, same setting in both ABBA arms */
+static _Atomic unsigned g_fg_status_expiry_samples; /* at most four per 300 real presents */
 #ifdef __ANDROID__
 static int g_pres_async_retire; /* exact opt-in, immutable before presenter startup */
 #endif
@@ -7687,6 +7688,19 @@ static void pres_job_trace(const pres_buf *b,const char *outcome) {
 /* Every recorded child has exactly one terminal outcome. GPU completion
  * refusal (budget/authority) is distinct from missing the child's vsync. */
 static void pres_child_expire(pres_buf *b, framegen_child_reason reason) {
+    if (b->generated && fg_status_selected() &&
+            atomic_fetch_add_explicit(&g_fg_status_expiry_samples,1,memory_order_relaxed)<4) {
+        runtime_fps_adaptive_frame current=runtime_fps_adaptive_snapshot();
+        FG_STATUS_LOG("[framegen-expiry-sample] source=%llu output=%u reason=%u adaptive_epoch=%llu current_epoch=%llu generated=%d interpolated=%d completion_result=%u target_ns=%llu record_done_ns=%llu enqueue_ns=%llu pickup_ns=%llu source_ready_ns=%llu output_ready_ns=%llu decision_ns=%llu queue_depth=%u; readiness is CPU fence publication, not GPU execution or scanout",
+            (unsigned long long)b->frame,(unsigned)(b-g_pres),(unsigned)reason,
+            (unsigned long long)b->adaptive_epoch,(unsigned long long)current.epoch,
+            b->generated,b->interpolated,b->job.completion_result,
+            (unsigned long long)b->desired_ns,(unsigned long long)b->record_done_ns,
+            (unsigned long long)b->enqueue_ns,(unsigned long long)b->dequeue_ns,
+            (unsigned long long)vk_present_ready_ns(b->source_fence),
+            (unsigned long long)vk_present_ready_ns(b->fence),
+            (unsigned long long)host_now_ns(),b->queue_depth);
+    }
     if (b->adaptive_epoch) {
         pthread_mutex_lock(&g_win_mu);
         if (g_adaptive_presenting==(int)(b-g_pres)) g_adaptive_presenting=-1;
@@ -9226,7 +9240,7 @@ static void *presenter(void *arg) {
 #endif
         int i = g_pres_q[g_pres_qh++ % (NPRES * 2)];
         if (g_pres[i].adaptive_epoch && g_pres[i].generated) g_adaptive_presenting=i;
-        if (g_pres_trace || g_pres_timeline || g_fg_job_trace) {
+        if (g_pres_trace || g_pres_timeline || g_fg_job_trace || fg_status_selected()) {
             g_pres[i].dequeue_ns=host_now_ns();
             g_pres[i].queue_depth=(unsigned)(g_pres_qt-g_pres_qh);
         }
@@ -9252,7 +9266,7 @@ static void *presenter(void *arg) {
         }
 #endif
         b->ready_ns = b->prediction.id || b->auto_frame.id || totk_ft_on() ? vk_present_ready_ns(b->fence) : 0;
-        if (g_pres_trace || g_pres_timeline || g_fg_job_trace) {
+        if (g_pres_trace || g_pres_timeline || g_fg_job_trace || fg_status_selected()) {
             b->own_ready_ns=vk_present_ready_ns(b->fence);
             b->pair_ready_ns=b->source_fence ? vk_present_ready_ns(b->source_fence) : b->own_ready_ns;
         }
@@ -9623,7 +9637,7 @@ static void pres_enqueue(int i) {
         totk_ft_handoff(b->timeline_frame, totk_ft_now());
         if (b->refresh_ns) totk_ft_present_slot(b->timeline_frame, b->desired_ns, b->slot_skipped);
     }
-    if (g_pres_trace || g_pres_slot_diag || g_pres_timeline) b->enqueue_ns=host_now_ns();
+    if (g_pres_trace || g_pres_slot_diag || g_pres_timeline || fg_status_selected()) b->enqueue_ns=host_now_ns();
     pres_queue_locked(i);
     pthread_cond_signal(&g_pres_cv); pthread_mutex_unlock(&g_win_mu);
 }
@@ -9836,7 +9850,7 @@ generated_enqueue:
     }
     vk_fg_gpu_end(vk_cb(),(unsigned)i);
     vk_fg_diag_dump((unsigned)i);
-    if (g_pres_trace || g_pres_slot_diag || g_pres_timeline || g_fg_job_trace) b->record_done_ns=host_now_ns();
+    if (g_pres_trace || g_pres_slot_diag || g_pres_timeline || g_fg_job_trace || fg_status_selected()) b->record_done_ns=host_now_ns();
     b->fence=vk_submit_now();
 #ifdef __ANDROID__
     if (b->zero && b->fence) g_ahb[i].foreign=1;
@@ -9847,7 +9861,7 @@ generated_enqueue:
     vk_fg_synthetic_range(real->fence+1,b->fence);
     g_bound_pipe=VK_NULL_HANDLE; g_dyn_dirty=1; memset(g_bound_set[0],0,sizeof g_bound_set[0]);
     pthread_mutex_lock(&g_win_mu);
-    if (g_pres_trace || g_pres_slot_diag || g_pres_timeline) b->enqueue_ns=host_now_ns();
+    if (g_pres_trace || g_pres_slot_diag || g_pres_timeline || fg_status_selected()) b->enqueue_ns=host_now_ns();
     pres_queue_locked(i); pthread_cond_signal(&g_pres_cv);
     pthread_mutex_unlock(&g_win_mu);
 }
@@ -10240,7 +10254,7 @@ enqueue:
     { uint64_t skipped = 0; for (int k = 0; k < 16; k++) skipped += g_stat_skips[k];
       b->ctr[0] = g_stat_draws; b->ctr[1] = g_stat_passes; b->ctr[2] = skipped; vk_res_counters(b->ctr + 3); b->frame = g_present_n; }
     pres_slot_diag_reset(b);
-    if (g_pres_trace || g_pres_slot_diag || g_pres_timeline) b->record_done_ns=host_now_ns();
+    if (g_pres_trace || g_pres_slot_diag || g_pres_timeline || fg_status_selected()) b->record_done_ns=host_now_ns();
     int lsfg_probe=vk_fg_lsfg_probe_requested();
     if (lsfg_probe) vk_fg_lsfg_submitting(vk_cb());
     if (b->adaptive_slots) {
@@ -10733,7 +10747,7 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
                 (unsigned long long)atomic_exchange(&g_hybrid_bins[5],0),
                 (unsigned long long)atomic_exchange(&g_hybrid_missing,0));
         if (fg_requested) {
-            LOGV("[framegen-display] last 300 real frames: ready=%llu generated=%llu completion-accepted=%llu handed-off=%llu expired=%llu no-buffer=%llu pending=%llu; generated=recorded outputs, handoff is NOT scanout; async window boundaries",
+            FG_STATUS_LOG("[framegen-display] last 300 real frames: ready=%llu generated=%llu completion-accepted=%llu handed-off=%llu expired=%llu no-buffer=%llu pending=%llu; generated=recorded outputs, handoff is NOT scanout; async window boundaries",
                 (unsigned long long)atomic_exchange(&g_fg_ready,0),
                 (unsigned long long)atomic_exchange(&g_fg_generated,0),
                 (unsigned long long)atomic_exchange(&g_fg_accepted,0),
@@ -10741,7 +10755,7 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
                 (unsigned long long)atomic_exchange(&g_fg_expired,0),
                 (unsigned long long)atomic_exchange(&g_fg_no_buffer,0),
                 (unsigned long long)atomic_load(&g_fg_pending));
-            LOGV("[framegen-expiry] source-missing=%llu source-late=%llu child-deadline=%llu completion-refused=%llu output=%llu window=%llu post=%llu",
+            FG_STATUS_LOG("[framegen-expiry] source-missing=%llu source-late=%llu child-deadline=%llu completion-refused=%llu output=%llu window=%llu post=%llu",
                 (unsigned long long)atomic_exchange(&g_fg_expiry[FRAMEGEN_CHILD_SOURCE_MISSING],0),
                 (unsigned long long)atomic_exchange(&g_fg_expiry[FRAMEGEN_CHILD_SOURCE_LATE],0),
                 (unsigned long long)atomic_exchange(&g_fg_expiry[FRAMEGEN_CHILD_DEADLINE],0),
@@ -10749,6 +10763,7 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
                 (unsigned long long)atomic_exchange(&g_fg_expiry[FRAMEGEN_CHILD_OUTPUT],0),
                 (unsigned long long)atomic_exchange(&g_fg_expiry[FRAMEGEN_CHILD_WINDOW],0),
                 (unsigned long long)atomic_exchange(&g_fg_expiry[FRAMEGEN_CHILD_POST],0));
+            atomic_store_explicit(&g_fg_status_expiry_samples,0,memory_order_relaxed);
         }
         if (fg_requested && FGX.diag) {
             LOGV("[framegen-admission] eligible-pairs ready=%llu no-midpoint(warmup/adjacency/clock/interval/refresh/late/slot)=%llu/%llu/%llu/%llu/%llu/%llu/%llu no-buffer=%llu source-shape=%llu generator-refused=%llu recorded=%llu",

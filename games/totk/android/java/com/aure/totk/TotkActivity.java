@@ -182,7 +182,12 @@ public final class TotkActivity extends NativeActivity {
     public static void gameSessionEvent(int event, byte[] log, byte[] data) { ExitNotice.nativeEvent(event, log, data); }
     @Override protected void onCreate(Bundle state) {
         ExitNotice.attach(this);
+        GameSettings.Pending starting = null;
+        try { starting = GameSettings.capture(getFilesDir(), android.os.Process.myPid()); }
+        catch (java.io.IOException | SecurityException failed) { Log.w("TotkSetup", "Could not capture game settings", failed); }
         super.onCreate(state);
+        try { GameSettings.started(getFilesDir(), starting); }
+        catch (java.io.IOException | SecurityException failed) { Log.w("TotkSetup", "Could not record game settings", failed); }
         // NativeActivity synchronously loads totk.env in ANativeActivity_onCreate.
         // Query only after super, before constructing a controller or display listener.
         // The companion art is generated on the device by the optional setup stage; without it the companion stays off.

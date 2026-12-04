@@ -2,11 +2,13 @@ package com.aure.totk.setup;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.app.ActivityManager;
 import android.os.Build;
 import android.os.LocaleList;
 import android.util.Log;
 import com.aure.totk.companion.DisplayClass;
 import com.aure.totk.companion.PresentationController;
+import com.aure.totk.GameSettings;
 import java.io.IOException;
 import java.util.Map;
 
@@ -54,6 +56,18 @@ final class SettingsStore {
             String why = failed.getMessage();
             return why == null || why.isEmpty() ? failed.getClass().getSimpleName() : why;
         }
+    }
+
+    /** Compare effective output, not raw preferences (inactive choices may be retained without changing the game).
+     * The native lock is checked by the caller; an empty/cached process alone never implies a resumable game. */
+    static boolean matchesRunning(Context context, Settings settings) {
+        ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+        java.util.List<ActivityManager.RunningAppProcessInfo> running = manager == null ? null : manager.getRunningAppProcesses();
+        if (running != null) for (ActivityManager.RunningAppProcessInfo process : running)
+            if (context.getPackageName().equals(process.processName))
+                return GameSettings.matches(context.getFilesDir(), process.pid,
+                        settings.env(locale(), StorageLocation.envValue(context)));
+        return false;
     }
 
     /** The second panel relative to the main display, even when this menu was opened on the second one. */

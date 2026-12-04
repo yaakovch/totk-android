@@ -37,6 +37,18 @@ final class Strings {
     static final String MAIN_MENU = "MAIN MENU";
     static final String START_GAME = "Start game";
     static final String START_HINT = "Continue from your saves";
+    static final String RESUME_GAME = "Resume game";
+    static final String RESUME_HINT = "Return to your running game";
+    static final String RESTART_GAME = "Restart with new settings";
+    static final String RESTART_HINT = "Apply your selection after a safe restart";
+    static final String RESTART_TITLE = "Restart to apply settings?";
+    static final String RESTART_BODY = "The running game keeps the settings it started with. Restarting applies your current selection. "
+            + "Progress since your last save will be lost. The app waits for any save in progress before closing; it does not create a new save.";
+    static final String RESTART_CONFIRM = "Restart game";
+    static final String RESTART_CONFIRM_HINT = "Apply new settings · continue from your last save";
+    static final String RESUME_CURRENT_HINT = "Keep playing with the current settings; save before restarting";
+    static final String SETTINGS_ACTIVE = "These settings match your running game. Resume continues the same session.";
+    static final String SETTINGS_PENDING = "These settings need a restart. Choose Restart with new settings, or return to the game to save first.";
     static final String GRAPHICS = "Graphics";
     static final String CONTROLS = "Controls & audio";
     static final String GAME_DATA = "Game data";
@@ -79,11 +91,11 @@ final class Strings {
     static final String DETECTED = "Detected";
     static final String CHOOSE_GRAPHICS = "Choose graphics";
     static final String SETUP_COMPLETE = "Setup complete · step 6 of 6";
-    static final String TAKES_EFFECT = "Takes effect when you start the game. Change it any time from this menu.";
+    static final String TAKES_EFFECT = "Settings apply when a new game session starts. A running game must restart to apply changes.";
     static final String GPU_COST = "GPU cost", ADDED_LATENCY = "Added latency", WORKS_WITH = "Works with", APPLIES = "Applies";
     static final String WHILE_PLAYING = "Change while playing", SOUND_BUFFER = "Sound buffer", GAME_RESOLUTION = "Game targets";
     static final String STRENGTH = "Strength";
-    static final String WHEN_STARTS = "when the game starts";
+    static final String WHEN_STARTS = "on a new game session";
     static final String LOCKED_FRAMEGEN = "Set by frame generation";
     static String latencyConstraint(Settings settings) {
         if (settings.frameGenerationEnabled()) return LOCKED_FRAMEGEN;

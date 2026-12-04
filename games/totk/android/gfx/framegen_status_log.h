@@ -31,6 +31,14 @@ static inline void fg_status_logcat(const char *format, ...)
 static inline void fg_status_logcat(const char *format, ...) { (void)format; }
 #endif
 
-/* Preserve the existing on-device file log verbatim. Deliberately opt in at a
- * few startup/periodic call sites instead of changing the general LOGV macro. */
-#define FG_STATUS_LOG(...) do { LOGV(__VA_ARGS__); fg_status_logcat(__VA_ARGS__); } while (0)
+/* Format once: callers include atomic_exchange counters. Evaluating the
+ * arguments separately for each sink consumes them in the file log and emits
+ * false zeroes to logcat. Ordinary unselected logging keeps its existing path. */
+#define FG_STATUS_LOG(...) do { \
+    if (fg_status_selected()) { \
+        char fg_status_line_[2048]; \
+        snprintf(fg_status_line_,sizeof fg_status_line_,__VA_ARGS__); \
+        LOGV("%s",fg_status_line_); \
+        fg_status_logcat("%s",fg_status_line_); \
+    } else { LOGV(__VA_ARGS__); } \
+} while (0)

@@ -40,6 +40,25 @@ Existing settings migrate to their matching combined profile. Switching to a
 Native profile explicitly turns generation off; changing the Adaptive target
 keeps Adaptive selected. The output profile is the only frame-policy control.
 
+## Applying a changed profile
+
+These performance settings are chosen when a game process starts. They are not
+applied live to an already running game. The menu keeps an immutable snapshot of
+the settings used by that process so its main action can say what will happen:
+
+- **Start game** starts a new session with the selected settings.
+- **Resume game** returns to an existing session whose launch settings still
+  match the menu.
+- **Restart with new settings** appears when the menu differs from the existing
+  session, or the old session's launch settings cannot be verified.
+
+The restart confirmation lets you resume first to save, or restart from the last
+save. Restart uses the application's existing safe-close path and starts the new
+process only after the previous process releases its game-data lock. Finishing
+pending writes does not create a new game save: save in game first if you want to
+keep your current progress. Ordinary Resume preserves the running session's
+original configuration.
+
 ## Display cadence and performance
 
 The new Thor modes request a 120 Hz Android display mode. They do not override

@@ -38,6 +38,7 @@ class View {
     void performClick() { if (enabled && click != null) click.onClick(this); }
 }
 class Widgets {
+    static final class Prompt { final TextView text = new TextView(); }
     static final class Row extends View {
         boolean dim;
         boolean dimmed() { return dim; }
@@ -73,7 +74,7 @@ class GameHold {
     static void log(SetupActivity activity, String message) { lines.add(message); }
     static void endSessionLog() { endedSessions++; }
 }
-class TextView { void setText(String text) {} }
+class TextView { String text; void setText(String text) { this.text = text; } }
 class StorageManager {
     int registered, removed;
     void registerStorageVolumeCallback(Object executor, Runnable callback) { registered++; }
@@ -88,7 +89,23 @@ class SetupService {
 }
 class Strings {
     static final String SAVE_WAIT_TIMEOUT = "save timeout", CLOSE_GAME_TIMEOUT = "close timeout";
+    static final String START_GAME = "Start game", RESUME_GAME = "Resume game", RESTART_GAME = "Restart with new settings";
+    static final String START_HINT = "start", RESUME_HINT = "resume", RESTART_HINT = "restart";
+    static final String TAKES_EFFECT = "next session", SETTINGS_PENDING = "restart needed", SETTINGS_ACTIVE = "same session";
+    static final String GRAPHICS = "Graphics", RESTART_TITLE = "Restart?", RESTART_BODY = "Last save only";
+    static final String RESTART_CONFIRM = "Restart", RESTART_CONFIRM_HINT = "Apply", RESUME_CURRENT_HINT = "Save first";
     static String gameLockError(String reason) { return reason; }
+}
+class SettingsStore {
+    static boolean match;
+    static String writeFailure;
+    static int writes;
+    static boolean matchesRunning(SetupActivity owner, Settings settings) { return match; }
+    static String writeEnv(SetupActivity owner, Settings settings) { writes++; return writeFailure; }
+}
+class GameLaunch {
+    static int resumes;
+    static void start(SetupActivity owner) { resumes++; }
 }
 class BaseActivity {
     protected void onStart() {}
@@ -113,7 +130,7 @@ class InstallState {
 JAVA_ACTIVITY = r'''
 }
 public final class SetupActivity extends BaseActivity {
-    enum Screen { HOME, SAVES, WELCOME, DATA, STORAGE, SETUP_STORAGE, INSTALL, UPDATE_DOWNLOAD }
+    enum Screen { HOME, SAVES, WELCOME, DATA, STORAGE, SETUP_STORAGE, INSTALL, UPDATE_DOWNLOAD, SAVE_ERROR }
     boolean ui, started = true, uiStarted, closingGame, closeSent, noteOk;
     GameLock.Result gameState = InstallState.next;
     final List<View> gameControls = new ArrayList<>();
@@ -121,6 +138,14 @@ public final class SetupActivity extends BaseActivity {
     String blockedNeed = "", closeId = "probe";
     String note = "";
     TextView gameNotice;
+    TextView detailApplyText;
+    Widgets.Prompt gameStartPrompt;
+    boolean gameRestartRequired;
+    Settings settings = new Settings(Map.of(), "");
+    String envError;
+    Object[][] choices;
+    int launches;
+    boolean launchAnyway;
     final ExitNotice exitNotice = new ExitNotice();
     ServiceConnection closeConnection, gameHoldConnection;
     boolean gameHoldFailed, gameHoldOpening, finishing, destroyed;
@@ -147,6 +172,16 @@ public final class SetupActivity extends BaseActivity {
     void offerPendingUpdate() {}
     void updateInstallResult() {}
     void updateDownloadProgress() {}
+    void finish() { finishing = true; }
+    void overridePendingTransition(int enter, int exit) {}
+    void showNote(String message) { note = message; }
+    void go(Screen next) { screen = next; }
+    void openChoice(String icon, String header, String title, String body, Object[]... options) { choices = options; }
+    void launchGame() { launchGame(false); }
+    void launchGame(boolean anyway) {
+        require(InstallState.next.free(), "new game launched before old game released lock");
+        launches++; launchAnyway = anyway;
+    }
     int renders, statuses, syncs, checks, notices;
     SetupActivity(File files) throws IOException { this.files = files; Files.createDirectories(new File(files, "state").toPath()); }
     File getFilesDir() { return files; }
@@ -198,6 +233,91 @@ JAVA_TESTS = r'''
         SetupActivity activity = new SetupActivity(new File(args[1]));
         int[] mutations = {0}, details = {0};
         switch (args[0]) {
+            case "resume-settings": {
+                activity.ui = true;
+                InstallState.next = activity.gameState = new GameLock.Result(GameLock.State.GAME, "lock=contended");
+                SettingsStore.match = true;
+                activity.gameStartPrompt = new Widgets.Prompt();
+                activity.detailApplyText = new TextView();
+                activity.refreshGameSettings();
+                require(activity.gameStartPrompt.text.text.equals(Strings.RESUME_GAME)
+                        && activity.detailApplyText.text.equals(Strings.SETTINGS_ACTIVE), "matching settings do not say Resume");
+                require(activity.routeRunningGame(false) && GameLaunch.resumes == 1 && activity.finishing,
+                        "unchanged settings did not return to the existing game");
+                require(activity.choices == null && activity.launches == 0 && SettingsStore.writes == 0
+                        && !new File(activity.files, "state/game-starting").exists(), "Resume pretended to start a new game");
+                break;
+            }
+            case "restart-settings":
+            case "restart-settings-timeout":
+            case "restart-settings-write-error":
+            case "restart-settings-already-free":
+            case "resume-old-settings": {
+                activity.ui = true;
+                InstallState.next = activity.gameState = new GameLock.Result(GameLock.State.GAME, "lock=contended");
+                SettingsStore.match = false;
+                activity.gameStartPrompt = new Widgets.Prompt();
+                activity.detailApplyText = new TextView();
+                activity.refreshGameSettings();
+                require(activity.gameStartPrompt.text.text.equals(Strings.RESTART_GAME)
+                        && activity.detailApplyText.text.equals(Strings.SETTINGS_PENDING), "changed/unknown settings do not say Restart");
+                require(activity.routeRunningGame(false) && activity.choices != null && activity.choices.length == 2,
+                        "changed settings resumed without the last-save choice");
+                require(!activity.closingGame && activity.binds == 0 && GameLaunch.resumes == 0 && activity.launches == 0,
+                        "opening the choice closed or resumed the game");
+                if (args[0].equals("resume-old-settings")) {
+                    ((Runnable) activity.choices[1][4]).run();
+                    require(GameLaunch.resumes == 1 && activity.launches == 0 && SettingsStore.writes == 0 && activity.binds == 0,
+                            "return-to-save choice restarted or rewrote the game");
+                    break;
+                }
+                if (args[0].equals("restart-settings-write-error")) {
+                    SettingsStore.writeFailure = "disk unavailable";
+                    ((Runnable) activity.choices[0][4]).run();
+                    require(activity.screen == Screen.SAVE_ERROR && !activity.closingGame && activity.binds == 0
+                            && activity.launches == 0, "failed settings write closed the running game");
+                    break;
+                }
+                if (args[0].equals("restart-settings-already-free")) {
+                    InstallState.next = new GameLock.Result(GameLock.State.FREE, "game ended during choice");
+                    ((Runnable) activity.choices[0][4]).run();
+                    require(activity.launches == 1 && activity.binds == 0 && !activity.closingGame,
+                            "game that ended during confirmation was not started directly");
+                    break;
+                }
+                Path saving = new File(activity.files, "state/save-busy").toPath();
+                Files.writeString(saving, "saving");
+                ((Runnable) activity.choices[0][4]).run();
+                require(activity.closingGame && activity.binds == 1 && activity.launches == 0, "confirmed restart skipped the close handshake");
+                activity.closePoll.run();
+                require(!activity.closeSent && activity.launches == 0, "restart interrupted an in-progress save");
+                Files.delete(saving);
+                activity.closePoll.run();
+                require(activity.closeSent && activity.launches == 0, "restart did not wait for native close completion");
+                if (args[0].equals("restart-settings-timeout")) {
+                    SystemClock.now = activity.closeDeadline;
+                    activity.closePoll.run();
+                    require(!activity.closingGame && activity.blockedAction == null && activity.launches == 0
+                            && activity.note.equals(Strings.CLOSE_GAME_TIMEOUT), "failed close launched a second game");
+                } else {
+                    InstallState.next = new GameLock.Result(GameLock.State.FREE, "native close completed");
+                    activity.closePoll.run(); activity.closePoll.run();
+                    require(activity.launches == 1 && !activity.closingGame && activity.blockedAction == null
+                            && activity.unbinds == 1, "restart did not launch exactly once after lock release");
+                }
+                break;
+            }
+            case "game-settings-gate": {
+                activity.ui = true;
+                require(!activity.routeRunningGame(false), "FREE was not a new launch");
+                activity.refreshGameSettings();
+                require(activity.gameActionLabel().equals(Strings.START_GAME), "FREE label is not Start");
+                InstallState.next = new GameLock.Result(GameLock.State.ERROR, "unreadable lock");
+                require(activity.routeRunningGame(false) && activity.note.contains("unreadable lock")
+                        && activity.choices == null && GameLaunch.resumes == 0 && activity.launches == 0,
+                        "lock error fell through to a launch or resume");
+                break;
+            }
             case "focus": {
                 InstallState.next = activity.gameState = new GameLock.Result(GameLock.State.GAME, "lock=contended");
                 Widgets.Row row = new Widgets.Row();
@@ -716,6 +836,7 @@ class SetupControlTests(unittest.TestCase):
         cls.source = source = (JAVA / 'SetupActivity.java').read_text()
         state = (JAVA / 'InstallState.java').read_text()
         methods = section(source, '    private void gameControl(', '    private void gameBanner(')
+        game_settings = section(source, '    private String gameActionLabel()', '    /** settings.env is rewritten')
         game_refresh = section(source, '    private void refreshGameState()', '    /** A foreground binding')
         close = section(source, '    private void closeGame()', '    // ---------- lifecycle')
         start = section(source, '    @Override protected void onStart()', '    @Override protected void onResume()')
@@ -727,7 +848,7 @@ class SetupControlTests(unittest.TestCase):
         show_tail = show.rsplit('        render();', 1)[1]
         logger = section(state, '    static void logGameDecision(', '    /** Only an acquired game lock')
         probe = cls.work / 'SetupActivity.java'
-        probe.write_text(JAVA_PRELUDE + logger + JAVA_ACTIVITY + methods + game_refresh + close
+        probe.write_text(JAVA_PRELUDE + logger + JAVA_ACTIVITY + methods + game_settings + game_refresh + close
                          + start + resume + stop + refresh + destroy
                          + '    private void showUi() { ui = true; render();' + show_tail + JAVA_TESTS)
         log = cls.work / 'android/util/Log.java'; log.parent.mkdir(parents=True); log.write_text(LOG)
@@ -767,6 +888,15 @@ int main(int argc, char **argv) {
 
     def test_free_controls_retain_original_activation_guards(self):
         self.probe('free-control')
+
+    def test_unchanged_settings_resume_without_a_new_launch_marker(self):
+        self.probe('resume-settings')
+
+    def test_changed_or_unknown_settings_require_a_choice_and_save_safe_restart(self):
+        for mode in ('restart-settings', 'resume-old-settings', 'restart-settings-already-free',
+                     'restart-settings-write-error', 'restart-settings-timeout', 'game-settings-gate'):
+            with self.subTest(mode=mode):
+                self.probe(mode)
 
     def test_dead_game_stale_save_marker_does_not_block_pending_action(self):
         self.probe('stale-save')

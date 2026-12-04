@@ -169,6 +169,9 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     private Widgets.Toggle skipToggle;
     private LinearLayout detailFacts;
     private TextView detailTitle, detailText, detailConstraint;
+    private TextView detailApplyText;
+    private Widgets.Prompt gameStartPrompt;
+    private boolean gameRestartRequired;
     private Diagram detailDiagram;
     private View detailNote;
     private String detailId = "";
@@ -840,13 +843,80 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         main.post(() -> { if (screen == Screen.HOME && !SetupService.status.running) buildStage(InstallState.OPTIONAL, true); });
     }
 
-    /** settings.env is rewritten right before the game starts, so it always matches the menu (and the device language).
+    private String gameActionLabel() {
+        return gameState.state != GameLock.State.GAME ? Strings.START_GAME
+                : gameRestartRequired ? Strings.RESTART_GAME : Strings.RESUME_GAME;
+    }
+    private String gameActionHint() {
+        return gameState.state != GameLock.State.GAME ? Strings.START_HINT
+                : gameRestartRequired ? Strings.RESTART_HINT : Strings.RESUME_HINT;
+    }
+    private String settingsApplyText() {
+        return gameState.state != GameLock.State.GAME ? Strings.TAKES_EFFECT
+                : gameRestartRequired ? Strings.SETTINGS_PENDING : Strings.SETTINGS_ACTIVE;
+    }
+    private void refreshGameSettings() {
+        gameRestartRequired = gameState.state == GameLock.State.GAME
+                && (settings == null || !SettingsStore.matchesRunning(this, settings));
+        if (gameStartPrompt != null) gameStartPrompt.text.setText(gameActionLabel());
+        if (detailApplyText != null) detailApplyText.setText(settingsApplyText());
+    }
+
+    /** Returning to the existing Activity does not reload native settings. Only an exact, current-process snapshot
+     * permits an ordinary Resume; missing legacy snapshots also need the explicit restart choice. */
+    private boolean routeRunningGame(boolean anyway) {
+        if (closingGame) return true;
+        gameState = InstallState.gameState(this);
+        if (gameState.free()) return false;
+        if (!ui) showUi();
+        if (gameState.state == GameLock.State.ERROR) { showNote(Strings.gameLockError(gameState.reason)); return true; }
+        if (SettingsStore.matchesRunning(this, settings)) { resumeGame(); return true; }
+        openChoice("refresh", Strings.GRAPHICS, Strings.RESTART_TITLE, Strings.RESTART_BODY,
+                new Object[]{"game:restart", Strings.RESTART_CONFIRM, Strings.RESTART_CONFIRM_HINT, true,
+                        (Runnable) () -> restartGame(anyway)},
+                new Object[]{"game:resume", Strings.RESUME_GAME, Strings.RESUME_CURRENT_HINT, false,
+                        (Runnable) this::resumeGame});
+        return true;
+    }
+
+    /** This explicit choice can return to the old settings so the player can save before restarting. */
+    private void resumeGame() {
+        if (closingGame) return;
+        GameLock.Result state = InstallState.gameState(this);
+        if (state.free()) { launchGame(); return; }
+        if (state.state == GameLock.State.ERROR) { showNote(Strings.gameLockError(state.reason)); return; }
+        try { GameLaunch.start(this); }
+        catch (RuntimeException failed) { showNote(Strings.gameLockError(failed.toString())); return; }
+        finish();
+        overridePendingTransition(0, 0);
+    }
+
+    /** The confirmation explains the last-save boundary. Reuse the same save-busy and native close handshake as
+     * Game data; launchGame runs only after closePoll proves the lock is free. Never kill the process. */
+    private void restartGame(boolean anyway) {
+        if (closingGame || !writeGameSettings(anyway)) return;
+        if (!needGameClosed("Applying new settings", () -> launchGame(anyway))) { closeGame(); return; }
+        launchGame(anyway);
+    }
+
+    private boolean writeGameSettings(boolean anyway) {
+        String failed = SettingsStore.writeEnv(this, settings);
+        if (failed == null || anyway) return true;
+        envError = failed;
+        if (!ui) showUi();
+        if (screen == Screen.SAVE_ERROR) render(); else go(Screen.SAVE_ERROR);
+        return false;
+    }
+
+    /** settings.env is rewritten right before a new game starts, so it matches the menu (and the device language).
      * If that write fails the game is not started silently with stale settings: the player chooses Retry or Start
      * anyway (which keeps whatever settings.env the last successful write left, or none = shipping defaults). A missing
      * or empty shader seed is refused first: the game would only show a black screen (the runtime logs "shader seed
      * error"), so Home says so and offers Build shaders instead. */
     private void launchGame() { launchGame(false); }
     private void launchGame(boolean anyway) {
+        if (settings == null) settings = SettingsStore.load(this);
+        if (routeRunningGame(anyway)) return;
         if (!InstallState.read(this).seedUsable()) {
             seedRefused = true;
             if (!ui) showUi();
@@ -867,14 +937,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
                     }});
             return;
         }
-        if (settings == null) settings = SettingsStore.load(this);
-        String failed = SettingsStore.writeEnv(this, settings);
-        if (failed != null && !anyway) {
-            envError = failed;
-            if (!ui) showUi();
-            if (screen == Screen.SAVE_ERROR) render(); else go(Screen.SAVE_ERROR);
-            return;
-        }
+        if (!writeGameSettings(anyway)) return;
         gameError = null;
         try { GameLock.start(getFilesDir(), System.currentTimeMillis(), android.os.Process.myPid(),
                 () -> GameLaunch.start(this)); }
@@ -1026,6 +1089,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     // ---------- layout scaffolding ----------
     private void clearLive() {
         gameControls.clear(); gameNotice = null; closeGameAction = null;
+        gameStartPrompt = null; detailApplyText = null;
         settingRows.clear(); presetCards.clear(); slotCards.clear(); stageRows.clear(); dataRows.clear();
         statusChip = null; statusLine = storageText = extrasNote = null;
         storageBar = null; ring = null; installAction = null; installPrompt = cancelPrompt = playPrompt = otherPrompt = null; skipToggle = null;
@@ -1055,6 +1119,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         restoreFocus = null;
         clearLive();
         gameState = InstallState.gameState(this);
+        refreshGameSettings();
         Rect bounds = getWindowManager().getCurrentWindowMetrics().getBounds();
         Theme.fit(bounds.width(), bounds.height());
         FrameLayout root = new FrameLayout(this);
@@ -1133,7 +1198,8 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     private Widgets.Prompt prompt(String key, String label, View.OnClickListener click) { return new Widgets.Prompt(this, key, label, click); }
     private Widgets.Prompt backPrompt() { return prompt("B", Strings.P_BACK, v -> back()); }
     private Widgets.Prompt startPrompt() {
-        Widgets.Prompt start = prompt("+", Strings.P_START, v -> startGame());
+        Widgets.Prompt start = prompt("+", gameActionLabel(), v -> startGame());
+        gameStartPrompt = start;
         start.setEnabled(InstallState.read(this).playable() && !seedRefused);
         return start;
     }
@@ -1230,7 +1296,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         if (noSeed) {
             start = homeItem(menu, "home:start", "refresh", Strings.BUILD_SHADERS, Strings.BUILD_SHADERS_HINT, v -> buildStage("shaders", true), 88, 8);
         } else {
-            start = homeItem(menu, "home:start", "play", Strings.START_GAME, accessLost ? Strings.ACCESS_START_HINT : missing ? Strings.MISSING_START_HINT : Strings.START_HINT,
+            start = homeItem(menu, "home:start", "play", gameActionLabel(), accessLost ? Strings.ACCESS_START_HINT : missing ? Strings.MISSING_START_HINT : gameActionHint(),
                     v -> { if (accessLost) openAccessSettings(); else startGame(); }, 88, 8);
             start.value(Theme.text(this, driverText, false, 18, Theme.TEXT3));
             start.dimmed(missing && !accessLost);
@@ -1340,7 +1406,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
             // Setup's last step: the recommended preset is selected; one press on Start game plays.
             String preset = settings.preset();
             primary = presetCards.get(presetCards.containsKey(preset) ? preset : "balanced");
-            Widgets.Action start = new Widgets.Action(this, Strings.START_GAME, true, v -> startGame());
+            Widgets.Action start = new Widgets.Action(this, gameActionLabel(), true, v -> startGame());
             start.setTag("start");
             board.put(start, 1100, 886, Widgets.Board.WRAP, Widgets.Board.WRAP, Widgets.Board.END, Widgets.Board.END);
         } else primary = settingRows.get(keys.get(0));
@@ -1397,6 +1463,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         refreshSettings();
     }
     private void refreshSettings() {
+        refreshGameSettings();
         for (Map.Entry<String, Widgets.Row> e : settingRows.entrySet()) {
             String key = e.getKey();
             Widgets.Row row = e.getValue();
@@ -1464,7 +1531,8 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         LinearLayout line = Widgets.row(this);
         TextView dot = Theme.text(this, "●", true, 14, Theme.ZONAI);
         line.addView(dot, Widgets.margins(Widgets.size(-2, -2), 0, 0, 14, 0));
-        line.addView(Theme.paragraph(this, Strings.TAKES_EFFECT, 18, Theme.TEXT3), new LinearLayout.LayoutParams(0, -2, 1));
+        detailApplyText = Theme.paragraph(this, settingsApplyText(), 18, Theme.TEXT3);
+        line.addView(detailApplyText, new LinearLayout.LayoutParams(0, -2, 1));
         noteRow.addView(line, Widgets.margins(Widgets.size(-1, -2), 0, 20, 0, 0));
         detail.addView(noteRow);
         detailNote = noteRow;
