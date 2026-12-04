@@ -1792,6 +1792,36 @@ static void android_lab_logcat_diagnostic(void) {
         fprintf(stderr,"[totk-lab-diagnostic] TOTK_FG_LAB_DIAG_LOGCAT=1: selected output profile enables existing logcat mirror; process only, timing evidence excluded\n");
 #endif
 }
+/* Same-driver allocator A/B, never a shipping default. Both values must be
+ * absent so this paired diagnostic cannot partially override a developer arm.
+ * Apply before any driver initialization; report only after the mirror starts. */
+static int android_lab_noslabcs_diagnostic(void) {
+#if defined(TOTK_FG_LAB_DIAG_NOSLABCS) && TOTK_FG_LAB_DIAG_NOSLABCS == 1
+    if (!fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),getenv("TOTK_FRAMEGEN_ENGINE"),
+            getenv("TOTK_FG_ADAPTIVE_SLOTS"),getenv("TOTK_FG_OUTPUT_HZ"))) return 0;
+    if (getenv("TU_DEBUG") != NULL || getenv("TOTK_FRAMEGEN_LEAD_REFRESHES") != NULL) return 2;
+    if (setenv("TU_DEBUG","noslabcs",0)) return -1;
+    if (setenv("TOTK_FRAMEGEN_LEAD_REFRESHES","1",0)) {
+        unsetenv("TU_DEBUG"); /* originally absent; do not leave a half-applied arm */
+        return -1;
+    }
+    return 1;
+#else
+    return 0;
+#endif
+}
+static void android_lab_noslabcs_report(int applied) {
+#if defined(TOTK_FG_LAB_DIAG_NOSLABCS) && TOTK_FG_LAB_DIAG_NOSLABCS == 1
+    if (!applied) return;
+    const char *debug=getenv("TU_DEBUG"), *lead=getenv("TOTK_FRAMEGEN_LEAD_REFRESHES");
+    if (applied==1 && debug && !strcmp(debug,"noslabcs") && lead && !strcmp(lead,"1"))
+        fprintf(stderr,"[totk-lab-diagnostic] arm=noslabcs-lead1 TOTK_FG_LAB_DIAG_NOSLABCS=1 effective TU_DEBUG=noslabcs TOTK_FRAMEGEN_LEAD_REFRESHES=1; process only, driver selection and files unchanged; allocator experiment, not a performance claim\n");
+    else fprintf(stderr,"[totk-lab-diagnostic] arm=noslabcs-lead1 inactive reason=%s; explicit environment values preserved and omitted\n",
+        applied==2 ? "explicit-driver-or-lead" : applied<0 ? "environment-allocation-failed" : "effective-values-changed");
+#else
+    (void)applied;
+#endif
+}
 static int start_game(const ANativeActivity *a) {
     /* The game data folder comes first, before the log that lives in it: the launcher's choice (settings.env
        TOTK_DATA_DIR, always written by this version's launcher), validated for its kind (android_storage.h). Without
@@ -1837,6 +1867,7 @@ static int start_game(const ANativeActivity *a) {
     snprintf(p, sizeof p, "%s/settings.env", a->internalDataPath); settings_file(p);
     snprintf(p, sizeof p, "%s/totk.env", g_data); env_file(p);
     android_driver_env_policy(); /* freeze driver options before any app worker or driver call */
+    int lab_driver_diagnostic=android_lab_noslabcs_diagnostic(); /* preserves any required chip default too */
     game_hold.enabled = android_game_hold_enabled(getenv("TOTK_GAME_HOLD"));
     const char *display_pause = getenv("TOTK_PAUSE_ON_DISPLAY_OFF");
     fprintf(stderr, "[totk-app] TOTK_PAUSE_ON_DISPLAY_OFF requested=%s enabled=%d (awake public external presentation outputs bypass built-in-owner sleep)\n",
@@ -1844,6 +1875,7 @@ static int start_game(const ANativeActivity *a) {
     gpu_profile_identity(a);
     android_lab_logcat_diagnostic(); /* after both environment files; diagnostic APKs only */
     log_mirror_start();   /* TOTK_LOGCAT is final now */
+    android_lab_noslabcs_report(lab_driver_diagnostic);
     live_ctl_start();     /* after totk.env: its values are the launch values a live "unset" returns to */
     thread_sampler_start();
     totk_thread_game_startup();   /* snapshot the allowed CPUs before any guest narrows its affinity */
