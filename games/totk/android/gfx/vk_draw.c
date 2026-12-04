@@ -9833,11 +9833,109 @@ static void pres_slot_exhaustion(uint64_t pair_real) {
     }
 }
 
+/* A producer-local receipt of an ACTUALLY sealed and queued child. Never read
+ * mutable presenter slots after waiting or infer the child ticket from a global
+ * last-submit counter. This default-off diagnostic changes issuance only; it
+ * grants no native completion, budget acceptance, or compositor ownership. */
+typedef struct {
+    uint64_t ticket, source_ticket, frame, epoch, window_generation;
+    uint64_t clock_generation, refresh_ns;
+    int display;
+    runtime_present_timeline_entry timeline;
+} pres_sibling_receipt;
+typedef enum {
+    PRES_SIBLING_READY, PRES_SIBLING_MISSING, PRES_SIBLING_DEADLINE,
+    PRES_SIBLING_STALE, PRES_SIBLING_WAIT_ERROR
+} pres_sibling_result;
+static int pres_sibling_diagnostic_selected(void) {
+#if defined(TOTK_FG_LAB_DIAG_SERIAL_SIBLINGS) && TOTK_FG_LAB_DIAG_SERIAL_SIBLINGS == 1
+    const char *target=getenv("TOTK_FG_OUTPUT_HZ"), *cap=getenv("TOTK_FG_REAL_CAP_HZ");
+    const char *slots=getenv("TOTK_FG_ADAPTIVE_SLOTS");
+    return fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),getenv("TOTK_FRAMEGEN_ENGINE"),
+        slots,target) && slots && !strcmp(slots,"0") && cap && !strcmp(cap,"30") &&
+        (!strcmp(target,"90") || !strcmp(target,"120"));
+#else
+    return 0;
+#endif
+}
+/* Called under the publication mutex only AFTER this exact child was queued.
+ * Failed/copy-only/prepared jobs leave an empty receipt and forfeit siblings. */
+static void pres_sibling_capture(pres_sibling_receipt *out, const pres_buf *b) {
+    if (!out) return;
+    *out=(pres_sibling_receipt){0};
+    if (!b || !b->fence || !b->source_fence || b->fence<=b->source_fence ||
+            b->generated!=1 || b->discard || b->adaptive_slots || !b->zero ||
+            !b->output_timeline || b->timeline_role!=RUNTIME_PRESENT_TIMELINE_GENERATED) return;
+    *out=(pres_sibling_receipt){.ticket=b->fence,.source_ticket=b->source_fence,
+        .frame=b->frame,.epoch=b->adaptive_epoch,.window_generation=b->generation,
+        .clock_generation=b->output_clock_generation,.refresh_ns=b->refresh_ns,
+        .display=b->timeline_display,.timeline=b->display_timeline};
+}
+static pres_sibling_result pres_sibling_current(const pres_sibling_receipt *r) {
+    if (!r || !r->ticket || !r->source_ticket || r->ticket<=r->source_ticket ||
+            !r->epoch || !r->window_generation || !r->clock_generation || !r->refresh_ns ||
+            r->timeline.vsync_id<0 || !r->timeline.deadline_ns ||
+            r->timeline.deadline_ns>r->timeline.expected_ns ||
+            r->timeline.expected_ns>(uint64_t)INT64_MAX) return PRES_SIBLING_MISSING;
+    uint64_t now=host_now_ns();
+    if (!now || now>=r->timeline.deadline_ns) return PRES_SIBLING_DEADLINE;
+    runtime_fps_adaptive_frame stamp=runtime_fps_adaptive_snapshot();
+    if (!stamp.eligible || stamp.epoch!=r->epoch) return PRES_SIBLING_STALE;
+    runtime_present_timelines clock;
+    pthread_mutex_lock(&g_win_mu);
+    int current=g_pres_timeline && g_win && r->window_generation==g_win_generation &&
+        r->display==g_win_display_id && runtime_android_output_timelines(&clock) &&
+        fg_output_timeline_current(&clock,r->clock_generation,r->refresh_ns,
+            runtime_android_output_timeline_display_id(),g_win_display_id,r->timeline,host_now_ns());
+    pthread_mutex_unlock(&g_win_mu);
+    if (host_now_ns()>=r->timeline.deadline_ns) return PRES_SIBLING_DEADLINE;
+    return current ? PRES_SIBLING_READY : PRES_SIBLING_STALE;
+}
+/* The recorder retains its existing replay lease and recorder mutex. GPU and
+ * completion workers publish g_done independently of the not-yet-sealed frame
+ * budget; waiting for vk_fg_complete/busy/compositor release here would be a
+ * cycle. The zero-timeout ticket poll is nonblocking. Never hold g_win_mu or
+ * Q.mu across it or the <=0.5 ms monotonic sleep, and never move the API deadline. */
+static pres_sibling_result pres_sibling_wait(const pres_sibling_receipt *r) {
+    for (;;) {
+        pres_sibling_result state=pres_sibling_current(r);
+        if (state!=PRES_SIBLING_READY) return state;
+        if (mtl_wait(r->ticket,0)) return pres_sibling_current(r);
+        uint64_t now=host_now_ns();
+        if (now>=r->timeline.deadline_ns) return PRES_SIBLING_DEADLINE;
+        uint64_t remain=r->timeline.deadline_ns-now;
+        uint64_t wake=now+(remain<UINT64_C(500000) ? remain : UINT64_C(500000));
+        struct timespec until={(time_t)(wake/UINT64_C(1000000000)),
+            (long)(wake%UINT64_C(1000000000))};
+        int result=clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&until,NULL);
+        if (result && result!=EINTR) return PRES_SIBLING_WAIT_ERROR;
+    }
+}
+/* At most one sample of each result per 300-real group; producer thread only.
+ * Numeric IDs and times are scoped diagnostics, never game or user content. */
+static void pres_sibling_report(const pres_sibling_receipt *r, uint64_t frame,
+        unsigned next, pres_sibling_result result, uint64_t start) {
+    static uint64_t group=UINT64_MAX;
+    static unsigned seen;
+    if (group!=frame/300) { group=frame/300; seen=0; }
+    unsigned bit=1u<<(unsigned)result;
+    if (seen&bit) return;
+    seen|=bit;
+    uint64_t now=host_now_ns();
+    FG_STATUS_LOG("[framegen-sibling-diagnostic] TOTK_FG_LAB_DIAG_SERIAL_SIBLINGS=1 frame=%llu next-child=%u result=%u ticket=%llu source-ticket=%llu epoch=%llu deadline-ns=%llu now-ns=%llu waited-ns=%llu (0=ready 1=missing 2=deadline 3=stale 4=wait-error; issuance only)",
+        (unsigned long long)frame,next,(unsigned)result,(unsigned long long)r->ticket,
+        (unsigned long long)r->source_ticket,(unsigned long long)r->epoch,
+        (unsigned long long)r->timeline.deadline_ns,(unsigned long long)now,
+        (unsigned long long)(now>=start ? now-start:0));
+}
+
 /* Synthetic output is a child of an immutable real reservation, never another
  * guest present/acquire or a second advancement of the real display lattice. */
 static void present_generated(const tex_t *t, vk_tex *x, int srgb, const pres_buf *real,
         uint32_t ow, uint32_t oh, const int crop[4], uint64_t midpoint,
-        const runtime_present_timeline_entry *timeline, float phase, int prepare_slots) {
+        const runtime_present_timeline_entry *timeline, float phase, int prepare_slots,
+        pres_sibling_receipt *receipt) {
+    if (receipt) *receipt=(pres_sibling_receipt){0};
     int interpolating = vk_fg_interpolating();
     int diagnose = interpolating && FGX.diag && FGX.eligible;
     if (!interpolating) midpoint = framegen_midpoint(real->desired_ns, real->refresh_ns, real->interval, host_now_ns());
@@ -10029,6 +10127,7 @@ generated_enqueue:
     pthread_mutex_lock(&g_win_mu);
     if (g_pres_trace || g_pres_slot_diag || g_pres_timeline || fg_status_selected()) b->enqueue_ns=host_now_ns();
     pres_queue_locked(i); pthread_cond_signal(&g_pres_cv);
+    pres_sibling_capture(receipt,b);
     pthread_mutex_unlock(&g_win_mu);
 }
 /* Called only by the recorder owner with no open guest primary. Optional
@@ -10463,7 +10562,7 @@ enqueue:
             clock_ok?clock.refresh_ns:0);
         if (clock_ok && slot_state==FG_ADAPTIVE_ACTIVE && vk_fg_qcom_active() && vk_fg_enabled()) {
             b->refresh_ns=clock.refresh_ns; b->interval=1;
-            present_generated(t,x,srgb,b,ow,oh,crop,0,NULL,0,1);
+            present_generated(t,x,srgb,b,ow,oh,crop,0,NULL,0,1,NULL);
         }
     } else if (vk_fg_adaptive()) adaptive_lease=vk_replay_lease_begin();
     b->fence = vk_submit_now();
@@ -10522,11 +10621,22 @@ enqueue:
             runtime_present_timeline_entry children[FG_OUTPUT_TIMELINE_CHILDREN];
             if (b->output_timeline)
                 planned=fg_output_timeline_children(&output_clock,&output_reservation,source_interval,planned,children);
+            int serial_siblings=b->output_timeline && pres_sibling_diagnostic_selected();
+            pres_sibling_receipt sibling={0};
             for (unsigned n=0;n<planned && (target || requested_output);n++) {
+                if (serial_siblings && n) {
+                    uint64_t wait_start=host_now_ns();
+                    pres_sibling_result result=pres_sibling_wait(&sibling);
+                    pres_sibling_report(&sibling,b->frame,n+1,result,wait_start);
+                    if (result!=PRES_SIBLING_READY) break; /* Forfeit, never re-anchor. */
+                }
                 const runtime_present_timeline_entry *child=NULL;
                 if (b->output_timeline) {
                     child=&children[n];
-                    if (host_now_ns()>=child->deadline_ns) continue;
+                    if (host_now_ns()>=child->deadline_ns) {
+                        if (serial_siblings) break;
+                        continue;
+                    }
                     target=child->expected_ns;
                 } else if (requested_output) {
                     target=fg_output_child_target(b->desired_ns,b->refresh_ns,source_interval,
@@ -10540,7 +10650,8 @@ enqueue:
                     g_adaptive_stats.refused[FG_ADAPTIVE_HORIZON]++; break;
                 }
                 uint64_t before=atomic_load_explicit(&g_fg_generated,memory_order_relaxed);
-                present_generated(t,x,srgb,b,ow,oh,crop,target,child,phase,0);
+                present_generated(t,x,srgb,b,ow,oh,crop,target,child,phase,0,
+                    serial_siblings ? &sibling:NULL);
                 if (atomic_load_explicit(&g_fg_generated,memory_order_relaxed)!=before) {
                     unsigned bin=(unsigned)(phase*4); if (bin>3) bin=3;
                     g_adaptive_stats.phase[bin]++; g_adaptive_stats.generated++;
@@ -10604,7 +10715,7 @@ enqueue:
                 if (older->timeline_role) older->display_timeline=real_timeline;
             }
             pres_enqueue(pair.real);
-            if (pair.midpoint_ns && vk_fg_enabled()) present_generated(t,x,srgb,b,ow,oh,crop,pair.midpoint_ns,g_pres_timeline?&child_timeline:NULL,0.5f,0);
+            if (pair.midpoint_ns && vk_fg_enabled()) present_generated(t,x,srgb,b,ow,oh,crop,pair.midpoint_ns,g_pres_timeline?&child_timeline:NULL,0.5f,0,NULL);
         }
     } else {
         int retained=vk_present_interp_leave(&g_pres_interp);
@@ -10623,11 +10734,11 @@ enqueue:
             b->desired_ns=direct.slot.desired_ns; b->copy_open_ns=direct.slot.copy_open_ns;
             pres_enqueue(i);
             if (b->interval==2 && direct.midpoint_ns && vk_fg_enabled())
-                present_generated(t,x,srgb,b,ow,oh,crop,direct.midpoint_ns,NULL,0.5f,0);
+                present_generated(t,x,srgb,b,ow,oh,crop,direct.midpoint_ns,NULL,0.5f,0,NULL);
             return;
         }
         pres_enqueue(i);
-        if (vk_fg_enabled() && !vk_fg_interpolating()) present_generated(t,x,srgb,b,ow,oh,crop,0,NULL,0.5f,0);
+        if (vk_fg_enabled() && !vk_fg_interpolating()) present_generated(t,x,srgb,b,ow,oh,crop,0,NULL,0.5f,0,NULL);
     }
 
     return;
