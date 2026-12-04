@@ -1047,10 +1047,22 @@ static int fg_timestamp(unsigned query, double *ms) {
     uint64_t t[2];
     VkResult r = vkGetQueryPoolResults(V.dev, F.queries, query, 2, sizeof t, t, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
     if (r != VK_SUCCESS) {
-        if (!atomic_load_explicit(&fg_suspended,memory_order_relaxed))
+        if (!atomic_load_explicit(&fg_suspended,memory_order_relaxed)) {
             FG_STATUS_LOG("[framegen-timestamp-refusal] query=%u kind=%s vk_result=%d; nonblocking timestamp lookup after covering completion, no missing-time fallback",
                 query,query<FG_SOURCES*2 ? "source-capture":
                     query<(FG_SOURCES+FG_OUTPUTS)*2 ? "generated-output":"source-stage",(int)r);
+            if (fg_status_selected()) {
+                /* Failure-only observation. Availability is reported separately
+                 * for the two endpoints; neither retry result nor duration is
+                 * used to accept work or relax the original refusal. */
+                uint64_t values[4]={0};
+                VkResult observed=vkGetQueryPoolResults(V.dev,F.queries,query,2,
+                    sizeof values,values,2*sizeof(uint64_t),
+                    VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+                FG_STATUS_LOG("[framegen-timestamp-endpoints] query=%u observed_result=%d begin_available=%llu end_available=%llu; observation-only nonblocking repeat, original refusal retained",
+                    query,(int)observed,(unsigned long long)values[1],(unsigned long long)values[3]);
+            }
+        }
         fg_suspend("GPU timestamps unavailable after completion fence"); return 0;
     }
     uint64_t mask = V.timestamp_bits >= 64 ? UINT64_MAX : (UINT64_C(1) << V.timestamp_bits)-1;
@@ -1579,40 +1591,51 @@ static void fg_authority_harvest(void) {
         (void)fg_authority_timestamp(i,&ignored);
     }
 }
-static int fg_source_timestamp(unsigned index, double *ms) {
+static int fg_source_timestamp(unsigned index, double *ms, const char *consumer, unsigned output) {
     *ms=0;
-    if (F.source[index].timed && !fg_timestamp(index*2, ms)) return 0;
+    if (F.source[index].timed && !fg_timestamp(index*2, ms)) goto unavailable;
     if (F.source[index].prepared && !vk_fg_interpolating()) {
         double warp;
-        if (!fg_timestamp((FG_SOURCES+FG_OUTPUTS+index)*2, &warp)) return 0;
+        if (!fg_timestamp((FG_SOURCES+FG_OUTPUTS+index)*2, &warp)) goto unavailable;
         *ms += warp;
     }
     if (F.source[index].transferred || F.source[index].ui_ready) {
         /* Interpolation's replay endpoint is the terminal transfer, so this
            single bracket also contains pair dilation and midpoint composition. */
         double replay;
-        if (!fg_timestamp((FG_SOURCES*2+FG_OUTPUTS+index)*2, &replay)) return 0;
+        if (!fg_timestamp((FG_SOURCES*2+FG_OUTPUTS+index)*2, &replay)) goto unavailable;
         *ms += replay;
     }
     if (F.source[index].replay_depth) {
         double depth_copy;
-        if (!fg_timestamp((FG_SOURCES*3+FG_OUTPUTS+index)*2, &depth_copy)) return 0;
+        if (!fg_timestamp((FG_SOURCES*3+FG_OUTPUTS+index)*2, &depth_copy)) goto unavailable;
         *ms += depth_copy;
     }
     if (F.source[index].real_ready) {
         double real_copy;
-        if (!fg_timestamp((FG_SOURCES*6+FG_OUTPUTS+index)*2,&real_copy)) return 0;
+        if (!fg_timestamp((FG_SOURCES*6+FG_OUTPUTS+index)*2,&real_copy)) goto unavailable;
         *ms+=real_copy;
     }
     if (F.source[index].native_scene_ready) {
         double native_copy;
-        if (!fg_timestamp((FG_SOURCES*7+FG_OUTPUTS+index)*2,&native_copy)) return 0;
+        if (!fg_timestamp((FG_SOURCES*7+FG_OUTPUTS+index)*2,&native_copy)) goto unavailable;
         *ms+=native_copy;
     }
     double authority;
-    if (!fg_authority_timestamp(index,&authority)) return 0;
+    if (!fg_authority_timestamp(index,&authority)) goto unavailable;
     *ms+=authority;
     return 1;
+unavailable:;
+    static _Atomic unsigned reported;
+    if (fg_status_selected() && !atomic_exchange_explicit(&reported,1,memory_order_relaxed)) {
+        const fg_source *s=&F.source[index];
+        FG_STATUS_LOG("[framegen-source-timestamp-state] consumer=%s source=%u output=%u capture_frame=%llu capture_epoch=%llu capture_ticket_predicted=%llu timed=%d prepared=%d ui_ready=%d transferred=%d replay_depth=%d real_ready=%d native_scene_ready=%d references=%d; immutable source flags, predicted capture ticket is NOT completion authority",
+            consumer,index,output,(unsigned long long)s->captured_real_frame,
+            (unsigned long long)s->capture_epoch,(unsigned long long)s->capture_ticket_predicted,
+            s->timed,s->prepared,s->ui_ready,s->transferred,s->replay_depth,s->real_ready,
+            s->native_scene_ready,atomic_load_explicit(&s->referenced,memory_order_acquire));
+    }
+    return 0;
 }
 static int fg_scene_format(VkFormat f) {
     switch (f) {
@@ -1663,7 +1686,7 @@ static int fg_source_acquire(void) {
         if (s->timed || (s->authority_snapshot &&
             !atomic_load_explicit(&s->authority_reported,memory_order_relaxed))) {
             double ms;
-            if (s->timed ? !fg_source_timestamp(i,&ms) : !fg_authority_timestamp(i,&ms)) return -1;
+            if (s->timed ? !fg_source_timestamp(i,&ms,"recycle",FG_OUTPUTS) : !fg_authority_timestamp(i,&ms)) return -1;
             fg_budget(ms);
             if (!vk_fg_enabled()) return -1;
         }
@@ -2492,7 +2515,7 @@ int vk_fg_capture(VkCommandBuffer cb, vk_tex *scene, unsigned sl, unsigned sa,
     memset(s->owned.descriptors,0,sizeof s->owned.descriptors);
     s->generation_template=0;
     s->pair_source = -1;
-    if (fg_dump_frame()) {
+    if (fg_dump_frame() || fg_status_selected()) {
         s->capture_epoch++;
         s->capture_cb=cb;
         s->capture_ticket_predicted=mtl_last_fence()+1;
@@ -3665,7 +3688,7 @@ int vk_fg_complete(unsigned slot) {
     double capture_ms=0, generate_ms=0;
     int ended=atomic_load_explicit(&o->ended,memory_order_acquire);
     if (!ended) fg_suspend("generated GPU timing boundary missing");
-    int measured=ended && fg_source_timestamp(o->source,&capture_ms) && fg_timestamp((FG_SOURCES+slot)*2,&generate_ms);
+    int measured=ended && fg_source_timestamp(o->source,&capture_ms,"output",slot) && fg_timestamp((FG_SOURCES+slot)*2,&generate_ms);
     fg_profile_source_publish(o->source);
     if (o->previous<FG_SOURCES) fg_profile_source_publish(o->previous);
     if (ended) fg_profile_output_publish(slot);

@@ -91,6 +91,7 @@ class Strings {
     static final String SAVE_WAIT_TIMEOUT = "save timeout", CLOSE_GAME_TIMEOUT = "close timeout";
     static final String START_GAME = "Start game", RESUME_GAME = "Resume game", RESTART_GAME = "Restart with new settings";
     static final String START_HINT = "start", RESUME_GAME_HINT = "resume", RESTART_HINT = "restart";
+    static final String CHECKING_GAME_SETTINGS = "Checking game settings", CHECKING_GAME_HINT = "Checking current session";
     static final String TAKES_EFFECT = "next session", SETTINGS_PENDING = "restart needed", SETTINGS_ACTIVE = "same session";
     static final String GRAPHICS = "Graphics", RESTART_TITLE = "Restart?", RESTART_BODY = "Last save only";
     static final String RESTART_CONFIRM = "Restart", RESTART_CONFIRM_HINT = "Apply", RESUME_CURRENT_HINT = "Save first";
@@ -100,8 +101,16 @@ class SettingsStore {
     static boolean match;
     static String writeFailure;
     static int writes;
-    static boolean matchesRunning(SetupActivity owner, Settings settings) { return match; }
+    static boolean matchesRunning(SetupActivity owner, Settings settings, RunningGameSettings running) { return match; }
     static String writeEnv(SetupActivity owner, Settings settings) { writes++; return writeFailure; }
+}
+class RunningGameSettings {
+    boolean waiting;
+    int stops, disposals;
+    void update(boolean enabled) {}
+    boolean pending() { return waiting; }
+    void stop() { stops++; waiting = false; }
+    void dispose() { disposals++; stop(); }
 }
 class GameLaunch {
     static int resumes;
@@ -140,12 +149,13 @@ public final class SetupActivity extends BaseActivity {
     TextView gameNotice;
     TextView detailApplyText;
     Widgets.Prompt gameStartPrompt;
-    boolean gameRestartRequired;
+    boolean gameRestartRequired, gameSettingsChecking, gameLaunchPending, gameLaunchAnyway;
+    final RunningGameSettings runningSettings = new RunningGameSettings();
     Settings settings = new Settings(Map.of(), "");
     String envError;
     Object[][] choices;
     int launches;
-    boolean launchAnyway;
+    boolean launchAnyway, routeAtLaunch;
     final ExitNotice exitNotice = new ExitNotice();
     ServiceConnection closeConnection, gameHoldConnection;
     boolean gameHoldFailed, gameHoldOpening, finishing, destroyed;
@@ -179,6 +189,7 @@ public final class SetupActivity extends BaseActivity {
     void openChoice(String icon, String header, String title, String body, Object[]... options) { choices = options; }
     void launchGame() { launchGame(false); }
     void launchGame(boolean anyway) {
+        if (routeAtLaunch && routeRunningGame(anyway)) return;
         require(InstallState.next.free(), "new game launched before old game released lock");
         launches++; launchAnyway = anyway;
     }
@@ -233,6 +244,43 @@ JAVA_TESTS = r'''
         SetupActivity activity = new SetupActivity(new File(args[1]));
         int[] mutations = {0}, details = {0};
         switch (args[0]) {
+            case "settings-query-resume":
+            case "settings-query-unknown":
+            case "settings-query-exit":
+            case "settings-query-stop": {
+                activity.ui = true; activity.routeAtLaunch = true;
+                InstallState.next = activity.gameState = new GameLock.Result(GameLock.State.GAME, "lock=contended");
+                activity.runningSettings.waiting = true;
+                activity.refreshGameSettings();
+                require(activity.gameActionLabel().equals(Strings.CHECKING_GAME_SETTINGS), "pending query falsely labelled Restart or Resume");
+                activity.launchGame(true);
+                require(activity.gameLaunchPending && activity.choices == null && activity.launches == 0
+                        && GameLaunch.resumes == 0 && !activity.closingGame, "Start bypassed pending live-session query");
+                if (args[0].equals("settings-query-stop")) {
+                    activity.onStop();
+                    activity.runningSettings.waiting = false; SettingsStore.match = true;
+                    activity.liveGameSettingsChanged();
+                    require(!activity.gameLaunchPending && activity.runningSettings.stops == 1
+                            && GameLaunch.resumes == 0 && activity.launches == 0, "late reply launched after menu stop");
+                    break;
+                }
+                if (args[0].equals("settings-query-exit")) InstallState.next = new GameLock.Result(GameLock.State.FREE, "game ended during query");
+                SettingsStore.match = args[0].equals("settings-query-resume");
+                activity.runningSettings.waiting = false;
+                activity.liveGameSettingsChanged();
+                require(!activity.gameLaunchPending, "completed query kept pending launch armed");
+                if (args[0].equals("settings-query-resume")) {
+                    require(GameLaunch.resumes == 1 && activity.launches == 0 && activity.choices == null,
+                            "matching reply did not resume the exact existing game");
+                } else if (args[0].equals("settings-query-exit")) {
+                    require(activity.launches == 1 && activity.launchAnyway && GameLaunch.resumes == 0,
+                            "query completion did not recheck native lock before launch");
+                } else {
+                    require(activity.choices != null && GameLaunch.resumes == 0 && activity.launches == 0 && !activity.closingGame,
+                            "unknown reply skipped explicit restart/resume choice");
+                }
+                break;
+            }
             case "resume-settings": {
                 activity.ui = true;
                 InstallState.next = activity.gameState = new GameLock.Result(GameLock.State.GAME, "lock=contended");
@@ -891,6 +939,11 @@ int main(int argc, char **argv) {
 
     def test_unchanged_settings_resume_without_a_new_launch_marker(self):
         self.probe('resume-settings')
+
+    def test_pending_settings_query_defers_start_and_rechecks_native_lock_and_lifecycle(self):
+        for mode in ('settings-query-resume', 'settings-query-unknown', 'settings-query-exit', 'settings-query-stop'):
+            with self.subTest(mode=mode):
+                self.probe(mode)
 
     def test_changed_or_unknown_settings_require_a_choice_and_save_safe_restart(self):
         for mode in ('restart-settings', 'resume-old-settings', 'restart-settings-already-free',

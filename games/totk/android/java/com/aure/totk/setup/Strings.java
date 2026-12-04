@@ -39,6 +39,8 @@ final class Strings {
     static final String START_HINT = "Continue from your saves";
     static final String RESUME_GAME = "Resume game";
     static final String RESUME_GAME_HINT = "Return to your running game";
+    static final String CHECKING_GAME_SETTINGS = "Checking game settings…";
+    static final String CHECKING_GAME_HINT = "Checking which settings the running game is using";
     static final String RESTART_GAME = "Restart with new settings";
     static final String RESTART_HINT = "Apply your selection after a safe restart";
     static final String RESTART_TITLE = "Restart to apply settings?";

@@ -170,6 +170,88 @@ int main(void) {
                                   (('android/log.h', stub),))
         self.assertIn('single-evaluation mirrored counters passed', output)
 
+    def test_timestamp_observation_cannot_accept_a_refused_source(self):
+        source = (GFX / 'vk_framegen.c').read_text()
+        timestamp = source[source.index('static int fg_timestamp('):
+                           source.index('static unsigned fg_profile_source_query(')]
+        source_timestamp = source[source.index('static int fg_source_timestamp('):
+                                  source.index('static int fg_scene_format(')]
+        stubs = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <math.h>
+typedef int VkResult;
+enum { VK_SUCCESS=0,VK_NOT_READY=1,VK_QUERY_RESULT_64_BIT=1,
+    VK_QUERY_RESULT_WITH_AVAILABILITY_BIT=2,FG_SOURCES=4,FG_OUTPUTS=9 };
+typedef struct {
+    uint64_t captured_real_frame,capture_epoch,capture_ticket_predicted;
+    int timed,prepared,transferred,ui_ready,replay_depth,real_ready,native_scene_ready;
+    _Atomic int referenced;
+} fg_source;
+static struct { int queries; fg_source source[FG_SOURCES]; } F;
+static struct { int dev; unsigned timestamp_bits;
+    struct { struct { double timestampPeriod; } limits; } props; } V;
+static _Atomic int fg_suspended;
+static int selected=1,fail_replay,original_reads,observation_reads;
+static int refusal_logs,availability_logs,source_logs;
+static void test_log(const char *format,...) {
+    char line[1024]; va_list args; va_start(args,format);
+    vsnprintf(line,sizeof line,format,args); va_end(args);
+    refusal_logs+=strstr(line,"[framegen-timestamp-refusal]")!=NULL;
+    availability_logs+=strstr(line,"begin_available=1 end_available=1")!=NULL;
+    source_logs+=strstr(line,"consumer=output source=1 output=3 capture_frame=744")!=NULL;
+}
+#define FG_STATUS_LOG(...) test_log(__VA_ARGS__)
+static int fg_status_selected(void) { return selected; }
+static int vk_fg_interpolating(void) { return 1; }
+static void fg_suspend(const char *reason) { (void)reason; fg_suspended=1; }
+static int fg_authority_timestamp(unsigned index,double *ms) {
+    assert(index==1); *ms=.05; return 1;
+}
+static VkResult vkGetQueryPoolResults(int device,int pool,unsigned query,unsigned count,
+        size_t size,void *data,size_t stride,unsigned flags) {
+    (void)device;(void)pool; assert(count==2);
+    uint64_t *values=data;
+    if (flags&VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+        assert(query==36 && size==4*sizeof(uint64_t) && stride==2*sizeof(uint64_t));
+        observation_reads++;
+        /* The diagnostic retry now succeeds. It is still not acceptance. */
+        values[0]=1000; values[1]=1; values[2]=2000; values[3]=1;
+        return VK_SUCCESS;
+    }
+    assert(size==2*sizeof(uint64_t) && stride==sizeof(uint64_t));
+    original_reads++;
+    if (fail_replay && query==36) return VK_NOT_READY;
+    values[0]=1000; values[1]=2000; return VK_SUCCESS;
+}
+'''
+        probe = r'''
+int main(void) {
+    V.timestamp_bits=64; V.props.limits.timestampPeriod=1;
+    F.source[1]=(fg_source){.captured_real_frame=744,.capture_epoch=8,
+        .capture_ticket_predicted=8123,.timed=1,.ui_ready=3,.referenced=3};
+    double ms=0;
+    assert(fg_source_timestamp(1,&ms,"output",3));
+    assert(fabs(ms-.052)<1e-9 && original_reads==2 && !observation_reads && !fg_suspended);
+    fail_replay=1; original_reads=0;
+    assert(!fg_source_timestamp(1,&ms,"output",3));
+    assert(original_reads==2 && observation_reads==1 && fg_suspended);
+    assert(refusal_logs==1 && availability_logs==1 && source_logs==1);
+    /* Nonselected modes do not execute the diagnostic query. */
+    selected=0; fg_suspended=0; original_reads=0;
+    assert(!fg_timestamp(36,&ms));
+    assert(original_reads==1 && observation_reads==1 && fg_suspended);
+    puts("failure-only timestamp observation preserves refusal passed");
+}
+'''
+        output = self.compile_run(stubs + timestamp + source_timestamp + probe)
+        self.assertIn('failure-only timestamp observation preserves refusal passed', output)
+
 
 if __name__ == '__main__':
     unittest.main()

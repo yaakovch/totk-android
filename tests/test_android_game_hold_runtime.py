@@ -157,6 +157,8 @@ JNIEXPORT jint JNICALL Java_com_aure_totk_HoldProbe_last(JNIEnv *env, jclass cls
 }
 '''
 STUBS = {
+    'com/aure/totk/GameSettingsProtocol.java': '''package com.aure.totk;
+public class GameSettingsProtocol { static android.os.IBinder binder() { return new android.os.Binder(); } }''',
     'android/os/Looper.java': 'package android.os; public class Looper { public static Looper getMainLooper() { return new Looper(); } }',
     'android/os/Process.java': 'package android.os; public class Process { public static int myPid() { return 42; } public static int myUid() { return 100; } }',
     'android/os/IBinder.java': 'package android.os; public interface IBinder {}',

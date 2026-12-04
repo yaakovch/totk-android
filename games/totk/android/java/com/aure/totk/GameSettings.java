@@ -5,19 +5,50 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.UUID;
 
 /** The settings actually read by this game process, independent of later menu edits.
- * No Android dependencies: the process-start capture and persisted comparison are host-tested. */
+ * No Android dependencies. The game exposes its immutable live session through GameSettingsProtocol;
+ * persisted records are diagnostic only and are never accepted as proof by the menu. */
 public final class GameSettings {
     private static final String VERSION = "totk-game-settings-v1";
     private static final String SNAPSHOT = "game-settings";
     private static boolean captured;
+    private static volatile Session active;
+
+    /** A fixed-size digest of the exact UTF-8 environment. The live Binder, not a PID or a disk record,
+     * authenticates this process-specific session; an empty service process has no active session. */
+    public static final class Session {
+        public final int pid;
+        public final String id, fingerprint;
+        public Session(int pid, String id, String fingerprint) {
+            if (pid <= 0 || id == null || id.length() > 96 || !id.startsWith(pid + ":") || !id.matches("[0-9]+:[0-9]+:[0-9a-f-]{36}")
+                    || fingerprint == null || !fingerprint.matches("[0-9a-f]{64}"))
+                throw new IllegalArgumentException("invalid live game settings identity");
+            this.pid = pid; this.id = id; this.fingerprint = fingerprint;
+        }
+        public boolean matches(String env) { return env != null && fingerprint.equals(fingerprint(env)); }
+    }
+
+    /** Read only from the game process. Never restore this value from the persisted snapshot. */
+    public static Session current() { return active; }
+
+    private static String fingerprint(String env) {
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(env.getBytes(StandardCharsets.UTF_8));
+            StringBuilder value = new StringBuilder(64);
+            for (byte b : hash) value.append(Character.forDigit((b >>> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
+            return value.toString();
+        } catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+    }
 
     public static final class Pending {
         private final String record, env;
-        private Pending(String record, String env) { this.record = record; this.env = env; }
+        private final Session session;
+        private Pending(String record, String env, Session session) { this.record = record; this.env = env; this.session = session; }
     }
 
     /** Capture before NativeActivity synchronously reads settings.env. Activity recreation and resume must not
@@ -26,7 +57,9 @@ public final class GameSettings {
         if (captured) return null;
         captured = true;
         String env = readEnv(filesDir);
-        return new Pending(VERSION + "\n" + pid + "\n" + processStart(pid) + "\n" + env, env);
+        String start = processStart(pid);
+        return new Pending(VERSION + "\n" + pid + "\n" + start + "\n" + env, env,
+                new Session(pid, pid + ":" + start + ":" + UUID.randomUUID(), fingerprint(env)));
     }
 
     /** Publish only after native startup returned. A failed Activity launch never creates a new snapshot. */
@@ -43,34 +76,7 @@ public final class GameSettings {
             }
             Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } finally { Files.deleteIfExists(temp.toPath()); }
-    }
-
-    /** Called only while the authoritative native game lock says GAME. A missing, legacy, unreadable or stale
-     * snapshot requires a restart; the setup process cannot claim that newly written settings are already active. */
-    public static boolean matches(File filesDir, int pid, String expectedEnv) {
-        return matchReason(filesDir, pid, expectedEnv).equals("match");
-    }
-
-    /** Bounded callers may log this result. It contains identities/lengths only, never environment contents. */
-    public static String matchReason(File filesDir, int pid, String expectedEnv) {
-        if (pid <= 0) return "process-missing";
-        if (expectedEnv == null) return "selection-missing";
-        String record;
-        try {
-            record = new String(Files.readAllBytes(new File(filesDir, "state/" + SNAPSHOT).toPath()), StandardCharsets.UTF_8);
-        } catch (NoSuchFileException missing) { return "snapshot-missing"; }
-        catch (IOException | SecurityException unavailable) { return "snapshot-read-" + unavailable.getClass().getSimpleName(); }
-        String[] lines = record.split("\n", 4);
-        if (lines.length != 4 || !lines[0].equals(VERSION) || !lines[1].matches("[0-9]+")
-                || !lines[2].matches("[0-9]+")) return "snapshot-invalid";
-        if (!lines[1].equals(String.valueOf(pid))) return "pid-mismatch recorded=" + lines[1];
-        String start;
-        try { start = processStart(pid); }
-        catch (IOException | SecurityException unavailable) { return "identity-read-" + unavailable.getClass().getSimpleName(); }
-        if (!start.equals(lines[2])) return "identity-mismatch";
-        return expectedEnv.equals(lines[3]) ? "match" : "environment-mismatch selected-bytes="
-                + expectedEnv.getBytes(StandardCharsets.UTF_8).length + " recorded-bytes="
-                + lines[3].getBytes(StandardCharsets.UTF_8).length;
+        active = pending.session;
     }
 
     /** Linux field 22 distinguishes a reused PID from the process that captured the settings. The comm field can

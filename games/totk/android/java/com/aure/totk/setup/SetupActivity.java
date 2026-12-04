@@ -171,7 +171,8 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     private TextView detailTitle, detailText, detailConstraint;
     private TextView detailApplyText;
     private Widgets.Prompt gameStartPrompt;
-    private boolean gameRestartRequired;
+    private boolean gameRestartRequired, gameSettingsChecking, gameLaunchPending, gameLaunchAnyway;
+    private final RunningGameSettings runningSettings = new RunningGameSettings(this, main, this::liveGameSettingsChanged);
     private Diagram detailDiagram;
     private View detailNote;
     private String detailId = "";
@@ -356,10 +357,12 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         boolean changed = next.state != gameState.state || next.state == GameLock.State.ERROR && !next.reason.equals(gameState.reason);
         gameState = next;
         updateGameHold();
+        refreshGameSettings();
         if (changed && ui && screen != Screen.INSTALL) {
             if (next.free() && !closingGame) blockedAction = null;
             render();
         }
+        if (gameLaunchPending && !gameSettingsChecking) main.post(this::liveGameSettingsChanged);
     }
     /** A foreground binding thaws a cached game before waiting for its save. Only the lock decides whether it closed;
      * binding can create an empty default process if the game dies between the check and bindService. */
@@ -666,6 +669,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         if (!gameHoldOpening) gameHoldFailed = false;
         gameHoldOpening = false;
         updateGameHold();
+        refreshGameSettings();
         startUi();
         requestedUpdate();
     }
@@ -694,6 +698,8 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     @Override protected void onStop() {
         started = false;
         gameHoldOpening = false;
+        gameLaunchPending = false;
+        runningSettings.stop();
         cancelClose();
         releaseGameHold("stop");
         exitNotice.pause();
@@ -734,6 +740,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         }
     };
     @Override protected void onDestroy() {
+        runningSettings.dispose();
         releaseGameHold("destroy");
         exitNotice.pause();
         cancelClose();
@@ -845,21 +852,38 @@ public final class SetupActivity extends Activity implements SetupService.Listen
 
     private String gameActionLabel() {
         return gameState.state != GameLock.State.GAME ? Strings.START_GAME
+                : gameSettingsChecking ? Strings.CHECKING_GAME_SETTINGS
                 : gameRestartRequired ? Strings.RESTART_GAME : Strings.RESUME_GAME;
     }
     private String gameActionHint() {
         return gameState.state != GameLock.State.GAME ? Strings.START_HINT
+                : gameSettingsChecking ? Strings.CHECKING_GAME_HINT
                 : gameRestartRequired ? Strings.RESTART_HINT : Strings.RESUME_GAME_HINT;
     }
     private String settingsApplyText() {
         return gameState.state != GameLock.State.GAME ? Strings.TAKES_EFFECT
+                : gameSettingsChecking ? Strings.CHECKING_GAME_HINT
                 : gameRestartRequired ? Strings.SETTINGS_PENDING : Strings.SETTINGS_ACTIVE;
     }
     private void refreshGameSettings() {
+        runningSettings.update(started && !isFinishing() && !isDestroyed() && gameState.state == GameLock.State.GAME);
+        gameSettingsChecking = gameState.state == GameLock.State.GAME && (!started || runningSettings.pending());
         gameRestartRequired = gameState.state == GameLock.State.GAME
-                && (settings == null || !SettingsStore.matchesRunning(this, settings));
+                && (settings == null || !SettingsStore.matchesRunning(this, settings, runningSettings));
         if (gameStartPrompt != null) gameStartPrompt.text.setText(gameActionLabel());
         if (detailApplyText != null) detailApplyText.setText(settingsApplyText());
+    }
+
+    /** Binder replies arrive asynchronously. Late/dead/stopped connection results are discarded by the client. */
+    private void liveGameSettingsChanged() {
+        if (!started || isFinishing() || isDestroyed()) return;
+        gameState = InstallState.gameState(this);
+        refreshGameSettings();
+        if (gameLaunchPending && !gameSettingsChecking) {
+            boolean anyway = gameLaunchAnyway;
+            gameLaunchPending = false;
+            launchGame(anyway); // Recheck the authoritative native lock before resuming or offering a restart.
+        } else if (ui) render();
     }
 
     /** Returning to the existing Activity does not reload native settings. Only an exact, current-process snapshot
@@ -870,7 +894,12 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         if (gameState.free()) return false;
         if (!ui) showUi();
         if (gameState.state == GameLock.State.ERROR) { showNote(Strings.gameLockError(gameState.reason)); return true; }
-        if (SettingsStore.matchesRunning(this, settings)) { resumeGame(); return true; }
+        refreshGameSettings();
+        if (gameSettingsChecking) {
+            gameLaunchPending = true; gameLaunchAnyway = anyway;
+            return true;
+        }
+        if (SettingsStore.matchesRunning(this, settings, runningSettings)) { resumeGame(); return true; }
         openChoice("refresh", Strings.GRAPHICS, Strings.RESTART_TITLE, Strings.RESTART_BODY,
                 new Object[]{"game:restart", Strings.RESTART_CONFIRM, Strings.RESTART_CONFIRM_HINT, true,
                         (Runnable) () -> restartGame(anyway)},

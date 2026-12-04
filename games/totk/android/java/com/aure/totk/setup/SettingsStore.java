@@ -2,13 +2,11 @@ package com.aure.totk.setup;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.app.ActivityManager;
 import android.os.Build;
 import android.os.LocaleList;
 import android.util.Log;
 import com.aure.totk.companion.DisplayClass;
 import com.aure.totk.companion.PresentationController;
-import com.aure.totk.GameSettings;
 import java.io.IOException;
 import java.util.Map;
 
@@ -62,15 +60,9 @@ final class SettingsStore {
 
     /** Compare effective output, not raw preferences (inactive choices may be retained without changing the game).
      * The native lock is checked by the caller; an empty/cached process alone never implies a resumable game. */
-    static boolean matchesRunning(Context context, Settings settings) {
-        ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
-        java.util.List<ActivityManager.RunningAppProcessInfo> running = manager == null ? null : manager.getRunningAppProcesses();
-        int pid = 0;
-        if (running != null) for (ActivityManager.RunningAppProcessInfo process : running)
-            if (context.getPackageName().equals(process.processName)) { pid = process.pid; break; }
-        String reason = GameSettings.matchReason(context.getFilesDir(), pid,
-                settings.env(locale(), StorageLocation.envValue(context)));
-        String diagnostic = "game-settings game-pid=" + pid + " reason=" + reason;
+    static boolean matchesRunning(Context context, Settings settings, RunningGameSettings running) {
+        String reason = running.matchReason(settings.env(locale(), StorageLocation.envValue(context)));
+        String diagnostic = "game-settings game-pid=" + running.pid() + " reason=" + reason;
         if (!diagnostic.equals(lastMatchDiagnostic) && matchDiagnostics < 12) {
             lastMatchDiagnostic = diagnostic;
             matchDiagnostics++;

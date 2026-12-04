@@ -1,7 +1,7 @@
-"""Live-game settings identity and immutable startup capture, using production Java.
+"""Immutable game-process settings capture, using production Java.
 
-The separate JVM check models the setup/game process boundary. Android task routing
-and the actual native lock remain device acceptance checks.
+Persisted records must never authenticate a live session, even with a matching PID.
+Binder transport/lifecycle is covered separately; Android routing still needs device checks.
 """
 from pathlib import Path
 import os
@@ -30,46 +30,43 @@ public final class GameSettingsProbe {
         switch (args[0]) {
             case "immutable": {
                 write(dir, A);
-                check(!GameSettings.matches(dir, pid, A), "legacy process guessed active settings");
-                check(GameSettings.matchReason(dir, pid, A).equals("snapshot-missing"), "missing snapshot reason lost");
+                check(GameSettings.current() == null, "legacy process guessed active settings");
                 GameSettings.Pending pending = GameSettings.capture(dir, pid);
-                check(!snapshot.exists(), "capture published before native startup");
+                check(!snapshot.exists() && GameSettings.current() == null, "capture published before native startup");
                 GameSettings.started(dir, pending);
-                check(GameSettings.matches(dir, pid, A), "successful start did not publish captured settings");
+                GameSettings.Session live = GameSettings.current();
+                check(live != null && live.pid == pid && live.matches(A), "successful start did not publish captured settings");
                 write(dir, B);
                 check(GameSettings.capture(dir, pid) == null, "Activity recreation recaptured pending settings");
                 GameSettings.started(dir, null);
-                check(GameSettings.matches(dir, pid, A) && !GameSettings.matches(dir, pid, B),
+                check(GameSettings.current() == live && live.matches(A) && !live.matches(B),
                         "later menu edit changed the active snapshot");
-                String reason = GameSettings.matchReason(dir, pid, B);
-                check(reason.startsWith("environment-mismatch ") && !reason.contains("TOTK_"), "diagnostic leaks environment contents");
+                check(live.fingerprint.length() == 64 && !live.fingerprint.contains("TOTK_"), "fingerprint leaks environment contents");
                 break;
             }
             case "failed-start": {
                 write(dir, A);
                 GameSettings.capture(dir, pid); // NativeActivity startup throws/exits: started is never called.
-                check(!snapshot.exists() && !GameSettings.matches(dir, pid, A), "failed startup looked resumable");
+                check(!snapshot.exists() && GameSettings.current() == null, "failed startup looked resumable");
                 break;
             }
             case "failed-capture": {
                 try { GameSettings.capture(dir, pid); throw new AssertionError("missing env read succeeded"); }
                 catch (IOException expected) { }
                 write(dir, B);
-                check(GameSettings.capture(dir, pid) == null && !GameSettings.matches(dir, pid, B),
+                check(GameSettings.capture(dir, pid) == null && GameSettings.current() == null,
                         "later Activity guessed the settings that failed to capture at process start");
                 break;
             }
             case "identity": {
-                write(dir, A); GameSettings.started(dir, GameSettings.capture(dir, pid));
-                check(!GameSettings.matches(dir, Integer.MAX_VALUE, A) && !GameSettings.matches(dir, 0, A), "stale PID accepted");
-                check(GameSettings.matchReason(dir, Integer.MAX_VALUE, A).startsWith("pid-mismatch recorded="), "PID reason lost");
-                String record = Files.readString(snapshot.toPath());
-                String[] lines = record.split("\\n", 4);
-                Files.writeString(snapshot.toPath(), lines[0] + "\n" + lines[1] + "\n0\n" + lines[3]);
-                check(!GameSettings.matches(dir, pid, A), "reused PID with another start identity accepted");
-                check(GameSettings.matchReason(dir, pid, A).equals("identity-mismatch"), "start identity reason lost");
+                snapshot.getParentFile().mkdirs();
+                Files.writeString(snapshot.toPath(), "totk-game-settings-v1\n" + pid + "\n0\n" + A);
+                check(GameSettings.current() == null, "disk snapshot with a reused PID authenticated an empty process");
+                write(dir, B); GameSettings.started(dir, GameSettings.capture(dir, pid));
+                GameSettings.Session live = GameSettings.current();
+                check(live.matches(B) && !live.matches(A), "old persisted settings replaced live settings");
                 Files.writeString(snapshot.toPath(), "legacy\n" + pid + "\n" + A);
-                check(!GameSettings.matches(dir, pid, A), "unrecognized snapshot accepted");
+                check(GameSettings.current() == live && live.matches(B), "disk mutation changed authenticated memory");
                 break;
             }
             case "startup-race": {
@@ -77,7 +74,7 @@ public final class GameSettingsProbe {
                 write(dir, B);
                 try { GameSettings.started(dir, pending); throw new AssertionError("startup race accepted"); }
                 catch (IOException expected) { }
-                check(!snapshot.exists() && !GameSettings.matches(dir, pid, A) && !GameSettings.matches(dir, pid, B),
+                check(!snapshot.exists() && GameSettings.current() == null,
                         "concurrent edit guessed which environment native loaded");
                 break;
             }
@@ -86,12 +83,12 @@ public final class GameSettingsProbe {
                 String env = settings.env("en-US", null);
                 write(dir, env); GameSettings.started(dir, GameSettings.capture(dir, pid));
                 settings.set("frame_gen_target", "119");
-                check(GameSettings.matches(dir, pid, settings.env("en-US", null)), "inactive adaptive target demanded restart");
+                check(GameSettings.current().matches(settings.env("en-US", null)), "inactive adaptive target demanded restart");
                 settings.set("frame_output", "adaptive");
-                check(!GameSettings.matches(dir, pid, settings.env("en-US", null)), "adaptive profile reused 30 fps source runtime");
+                check(!GameSettings.current().matches(settings.env("en-US", null)), "adaptive profile reused 30 fps source runtime");
                 settings.set("frame_output", "qcom4x");
-                check(GameSettings.matches(dir, pid, settings.env("en-US", null)), "reverting effective settings still demanded restart");
-                check(!GameSettings.matches(dir, pid, settings.env("ja-JP", null)), "language change falsely claimed active");
+                check(GameSettings.current().matches(settings.env("en-US", null)), "reverting effective settings still demanded restart");
+                check(!GameSettings.current().matches(settings.env("ja-JP", null)), "language change falsely claimed active");
                 break;
             }
             case "server": {
@@ -102,8 +99,8 @@ public final class GameSettingsProbe {
             }
             case "client": {
                 int gamePid = Integer.parseInt(args[2]);
-                check(gamePid != pid && GameSettings.matches(dir, gamePid, A) && !GameSettings.matches(dir, gamePid, B),
-                        "setup JVM could not identify immutable settings from the live game JVM");
+                check(gamePid != pid && snapshot.exists() && GameSettings.current() == null,
+                        "another process restored a live session from the game JVM's persisted snapshot");
                 break;
             }
             default: throw new AssertionError("unknown mode");
@@ -158,7 +155,7 @@ class GameSettingsTests(unittest.TestCase):
     def test_effective_profile_changes_require_restart_but_inactive_choices_do_not(self):
         self.probe('effective')
 
-    def test_setup_process_compares_against_live_game_process(self):
+    def test_another_process_cannot_restore_a_session_from_the_shared_snapshot(self):
         case = tempfile.mkdtemp(prefix='case-', dir=self.work)
         game = subprocess.Popen(self.java_args('server', case), text=True, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -179,3 +176,7 @@ class GameSettingsTests(unittest.TestCase):
         launch = menu.split('private void launchGame(boolean anyway)', 1)[1].split('private void startGame()', 1)[0]
         self.assertLess(launch.index('routeRunningGame(anyway)'), launch.index('GameLock.start('))
         self.assertNotIn('GameSettings.started(', menu)
+        store = (JAVA / 'setup/SettingsStore.java').read_text()
+        self.assertNotIn('/proc/', store)
+        self.assertNotIn('GameSettings.matchReason', store)
+        self.assertIn('running.matchReason(', store)
