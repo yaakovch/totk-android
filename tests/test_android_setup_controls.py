@@ -90,7 +90,7 @@ class SetupService {
 class Strings {
     static final String SAVE_WAIT_TIMEOUT = "save timeout", CLOSE_GAME_TIMEOUT = "close timeout";
     static final String START_GAME = "Start game", RESUME_GAME = "Resume game", RESTART_GAME = "Restart with new settings";
-    static final String START_HINT = "start", RESUME_HINT = "resume", RESTART_HINT = "restart";
+    static final String START_HINT = "start", RESUME_GAME_HINT = "resume", RESTART_HINT = "restart";
     static final String TAKES_EFFECT = "next session", SETTINGS_PENDING = "restart needed", SETTINGS_ACTIVE = "same session";
     static final String GRAPHICS = "Graphics", RESTART_TITLE = "Restart?", RESTART_BODY = "Last save only";
     static final String RESTART_CONFIRM = "Restart", RESTART_CONFIRM_HINT = "Apply", RESUME_CURRENT_HINT = "Save first";

@@ -849,7 +849,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     }
     private String gameActionHint() {
         return gameState.state != GameLock.State.GAME ? Strings.START_HINT
-                : gameRestartRequired ? Strings.RESTART_HINT : Strings.RESUME_HINT;
+                : gameRestartRequired ? Strings.RESTART_HINT : Strings.RESUME_GAME_HINT;
     }
     private String settingsApplyText() {
         return gameState.state != GameLock.State.GAME ? Strings.TAKES_EFFECT
