@@ -36,6 +36,15 @@ class FramegenOutputTimeline(unittest.TestCase):
     def test_real_api_entries_phase_reservation_and_deadlines(self):
         self.assertIn('passed (CPU policy only)', self.compile_run(GFX / 'test_framegen_output_timeline.c'))
 
+    def test_native_profile_lead_getter_preserves_explicit_values_and_latches(self):
+        source = (GFX / 'vk_framegen.c').read_text()
+        # The shared extractor recognizes file-local definitions. Only linkage
+        # changes here; the getter's complete production body is compiled.
+        source = source.replace('unsigned vk_fg_lead_refreshes(void)',
+                                'static unsigned vk_fg_lead_refreshes(void)', 1)
+        body = production_function(source, 'vk_fg_lead_refreshes')
+        self.assertIn('native profile lead: passed', self.compile_run(LEAD_PRELUDE + body + LEAD_MAIN))
+
     def test_pending_native_budget_retains_job_until_ready_yield_or_deadline(self):
         source = (GFX / 'vk_draw.c').read_text()
         body = production_function(source, 'pres_output_completion_wait')
@@ -47,6 +56,45 @@ class FramegenOutputTimeline(unittest.TestCase):
                        ('pres_enqueue_locked', 'pres_output_enqueue'))
         self.assertIn('atomic reservation: passed', self.compile_run(QUEUE_PRELUDE + body + QUEUE_MAIN))
 
+
+LEAD_PRELUDE = r'''
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "framegen_output_timeline.h"
+static _Atomic int fg_lead_config=-1;
+'''
+LEAD_MAIN = r'''
+static void option(const char *key,const char *value) {
+    assert(!(value ? setenv(key,value,1):unsetenv(key)));
+}
+static void profile(const char *target,const char *cap,const char *override,unsigned expected) {
+    option("TOTK_FG_OUTPUT_HZ",target);option("TOTK_FG_REAL_CAP_HZ",cap);
+    option("TOTK_FRAMEGEN_LEAD_REFRESHES",override);
+    atomic_store(&fg_lead_config,-1);
+    assert(vk_fg_lead_refreshes()==expected);
+    option("TOTK_FRAMEGEN_LEAD_REFRESHES",expected==2 ? "1":"2");
+    option("TOTK_FG_OUTPUT_HZ",NULL);option("TOTK_FG_REAL_CAP_HZ",NULL);
+    assert(vk_fg_lead_refreshes()==expected); /* Fixed for the run, not a live setting. */
+}
+int main(void) {
+    option("TOTK_FRAMEGEN","adaptive");option("TOTK_FRAMEGEN_ENGINE","qcom");
+    option("TOTK_FG_ADAPTIVE_SLOTS","0");
+    profile("90","30",NULL,2);profile("120","30",NULL,2);
+    profile("60","30",NULL,1);profile("120","60",NULL,1);
+    profile("90","60",NULL,1);profile("73","60",NULL,1);
+    profile("120",NULL,NULL,1);profile(NULL,"30",NULL,1);
+    profile("120","30","1",1);profile("120","30","",1);
+    profile("120","30","invalid",1);profile("120","30","02",1);
+    profile("60","30","2",2);profile("120","60","2",2);
+    option("TOTK_FG_ADAPTIVE_SLOTS","1");profile("120","30",NULL,1);
+    option("TOTK_FG_ADAPTIVE_SLOTS","0");option("TOTK_FRAMEGEN","locked");
+    profile("120","30",NULL,1);profile("120","30","2",2);
+    puts("native profile lead: passed");return 0;
+}
+'''
 
 WAIT_PRELUDE = r'''
 #define _POSIX_C_SOURCE 200809L

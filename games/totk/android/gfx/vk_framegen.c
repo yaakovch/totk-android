@@ -24,6 +24,7 @@
 #include "framegen_job_trace.h"
 #include "framegen_dispatch_trace.h"
 #include "framegen_adaptive_defaults.h"
+#include "framegen_output_timeline.h"
 #include <sys/stat.h>
 
 /* One deliberately blocking diagnostic capture, never an admission policy.
@@ -533,8 +534,10 @@ int vk_fg_adaptive_lean_span(void) {
 unsigned vk_fg_lead_refreshes(void) {
     int lead=atomic_load_explicit(&fg_lead_config,memory_order_relaxed);
     if (lead < 0) {
-        const char *e=getenv("TOTK_FRAMEGEN_LEAD_REFRESHES");
-        lead=e && !strcmp(e,"2") ? 2 : 1;
+        lead=(int)fg_output_lead_refreshes(getenv("TOTK_FRAMEGEN_LEAD_REFRESHES"),
+            getenv("TOTK_FRAMEGEN"),getenv("TOTK_FRAMEGEN_ENGINE"),
+            getenv("TOTK_FG_ADAPTIVE_SLOTS"),getenv("TOTK_FG_OUTPUT_HZ"),
+            getenv("TOTK_FG_REAL_CAP_HZ"));
         atomic_store_explicit(&fg_lead_config,lead,memory_order_relaxed);
     }
     return (unsigned)lead;

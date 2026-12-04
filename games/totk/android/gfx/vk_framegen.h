@@ -26,7 +26,8 @@ int vk_fg_adaptive(void); /* exact opt-in; captured UI, target-time generation *
 /* JOB_TRACE's existing cached atomic only: no configuration initialization,
  * policy probe, driver call or change to admission when used at boundaries. */
 int vk_fg_job_trace_enabled(void);
-unsigned vk_fg_lead_refreshes(void); /* locked-only1(default) or2; fixed for the run */
+/* Fixed for the run: Lab3x/4x default2, other profiles1; explicit exact2 wins. */
+unsigned vk_fg_lead_refreshes(void);
 /* Hybrid capture gate only; static selection remains valid for queued output
  * completion, timestamp allocation and bounded presenter ownership in native60 mode. */
 int vk_fg_capturing(void);

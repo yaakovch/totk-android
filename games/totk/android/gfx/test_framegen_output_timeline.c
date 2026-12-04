@@ -1,6 +1,7 @@
 /* Production API-entry policy only; no Android, GPU, or scanout simulation. */
 #include "framegen_output_timeline.h"
 #include "framegen_adaptive.h"
+#include "vk_present_slots.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -18,7 +19,101 @@ static runtime_present_timelines snapshot(void) {
     }
     return c;
 }
+static void profile_lead(void) {
+    const struct { const char *mode; unsigned lead; } modes[]={
+        {NULL,1},{"",1},{"0",1},{"1",1},{"interp",1},{"hybrid",1},
+        {"locked",1},{"adaptive",2},{"ADAPTIVE",1}
+    };
+    const struct { const char *value; unsigned lead; } overrides[]={
+        {"",1},{"0",1},{"1",1},{"2",2},{"3",1},{"02",1},
+        {" 2",1},{"2 ",1},{"-2",1},{"true",1}
+    };
+    for (unsigned m=0;m<sizeof modes/sizeof *modes;m++) {
+        CHECK(fg_output_lead_refreshes(NULL,modes[m].mode,"qcom","0","120","30")==modes[m].lead);
+        for (unsigned o=0;o<sizeof overrides/sizeof *overrides;o++)
+            CHECK(fg_output_lead_refreshes(overrides[o].value,modes[m].mode,
+                "qcom","0","120","30")==overrides[o].lead);
+    }
+    /* Adaptive keeps one refresh even when its target equals fixed3x/4x.
+     * Nearby/custom targets with a30 cap do not acquire this new default. */
+    for (unsigned target=30;target<=120;target++) {
+        char text[4]; snprintf(text,sizeof text,"%u",target);
+        CHECK(fg_output_lead_refreshes(NULL,"adaptive","qcom","0",text,"60")==1);
+        CHECK(fg_output_lead_refreshes(NULL,"adaptive","qcom","0",text,"30")==
+            (target==90 || target==120 ? 2u:1u));
+    }
+    const char *other_engines[]={NULL,"","QCOM","camera","lsfg"};
+    for (unsigned i=0;i<sizeof other_engines/sizeof *other_engines;i++)
+        CHECK(fg_output_lead_refreshes(NULL,"adaptive",other_engines[i],"0","120","30")==1);
+    const char *other_slots[]={"1","","00","2","bad"};
+    for (unsigned i=0;i<sizeof other_slots/sizeof *other_slots;i++)
+        CHECK(fg_output_lead_refreshes(NULL,"adaptive","qcom",other_slots[i],"120","30")==1);
+    CHECK(fg_output_lead_refreshes(NULL,"adaptive","qcom",NULL,"90","30")==2);
+    const char *other_caps[]={NULL,"","030","45","60","120"};
+    for (unsigned i=0;i<sizeof other_caps/sizeof *other_caps;i++)
+        CHECK(fg_output_lead_refreshes(NULL,"adaptive","qcom","0","120",other_caps[i])==1);
+    const char *other_targets[]={NULL,"","29","090","0120","121","120 ","bad"};
+    for (unsigned i=0;i<sizeof other_targets/sizeof *other_targets;i++)
+        CHECK(fg_output_lead_refreshes(NULL,"adaptive","qcom","0",other_targets[i],"30")==1);
+    CHECK(fg_output_lead_refreshes("2",NULL,NULL,NULL,NULL,NULL)==2);
+}
+static void profile_reservations(void) {
+    const struct { const char *target,*cap; unsigned children,source_ticks,index,buffers; } profiles[]={
+        {"60","30",1,4,0,7},  /* Fixed2x. */
+        {"90","30",2,4,1,8},  /* Fixed3x: one later API entry. */
+        {"120","30",3,4,1,8}, /* Fixed4x: one later API entry. */
+        {"120","60",1,2,0,7}, /* Adaptive120 keeps its successful lead. */
+        {"73","60",1,2,0,7}
+    };
+    runtime_present_timelines c=snapshot();
+    const uint64_t now=BASE+1000000;
+    for (unsigned p=0;p<sizeof profiles/sizeof *profiles;p++) {
+        unsigned lead=fg_output_lead_refreshes(NULL,"adaptive","qcom","0",
+            profiles[p].target,profiles[p].cap);
+        fg_output_timeline_reservation previous={0},next={0};
+        CHECK(fg_output_timeline_reserve(&c,now,1,0,&previous));
+        fg_output_timeline_reservation saved=previous;
+        CHECK(fg_output_timeline_reserve(&c,now,lead,0,&next));
+        CHECK(next.index==profiles[p].index);
+        CHECK(!memcmp(&next.real,&c.entries[next.index],sizeof next.real));
+        CHECK(next.real.deadline_ns>=now+lead*PERIOD+FG_OUTPUT_TIMELINE_GUARD_NS);
+        const uint64_t interval=profiles[p].source_ticks*PERIOD;
+        runtime_present_timeline_entry old_children[4],children[4];
+        CHECK(fg_output_timeline_children(&c,&previous,interval,profiles[p].children,old_children)==profiles[p].children);
+        CHECK(fg_output_timeline_children(&c,&next,interval,profiles[p].children,children)==profiles[p].children);
+        for (unsigned n=0;n<profiles[p].children;n++) {
+            fg_adaptive_policy phase={.previous={.sim_ns=100,.anchor_ns=BASE-interval},
+                .current={.sim_ns=200,.anchor_ns=BASE},.display_anchor_ns=previous.real.expected_ns,
+                .state=FG_ADAPTIVE_ACTIVE};
+            float old_phase=-1,new_phase=-1;
+            CHECK(fg_adaptive_phase(&phase,old_children[n].expected_ns,0,&old_phase));
+            phase.display_anchor_ns=next.real.expected_ns;
+            CHECK(fg_adaptive_phase(&phase,children[n].expected_ns,0,&new_phase));
+            CHECK(fabsf(new_phase-old_phase)<0.000001f);
+            CHECK(phase.previous.anchor_ns==BASE-interval && phase.current.anchor_ns==BASE);
+            if (profiles[p].children==3)
+                CHECK(children[n].vsync_id==c.entries[next.index+n+1].vsync_id);
+        }
+        CHECK(!memcmp(&previous,&saved,sizeof saved)); /* New lead never retimes queued work. */
+        for (unsigned requested=0;requested<=4;requested++) {
+            CHECK(vk_present_slots_buffers(1,lead,requested,0)==profiles[p].buffers);
+            CHECK(vk_present_slots_buffers(1,lead,requested,1)==profiles[p].buffers+1);
+            CHECK(vk_present_slots_buffers(1,lead,requested,1)<=VK_PRESENT_SLOT_CAPACITY);
+        }
+    }
+    /* Extra lead cannot invent missing future predictions or compress phases. */
+    fg_output_timeline_reservation real={0},saved={.index=99};
+    c.count=1; real=saved;
+    CHECK(!fg_output_timeline_reserve(&c,now,2,0,&real));
+    CHECK(!memcmp(&real,&saved,sizeof real));
+    c.count=4;
+    CHECK(fg_output_timeline_reserve(&c,now,2,0,&real));
+    runtime_present_timeline_entry children[4]={{.vsync_id=-99}};
+    CHECK(!fg_output_timeline_children(&c,&real,4*PERIOD,3,children));
+    CHECK(children[0].vsync_id==-99);
+}
 int main(void) {
+    profile_lead(); profile_reservations();
     CHECK(fg_output_timeline_selected("adaptive","qcom","0","120"));
     CHECK(fg_output_timeline_selected("adaptive","qcom",NULL,"73"));
     CHECK(!fg_output_timeline_selected("adaptive","qcom","1","120"));

@@ -20,6 +20,18 @@ static inline int fg_output_timeline_selected(const char *mode, const char *engi
     return mode && !strcmp(mode,"adaptive") && engine && !strcmp(engine,"qcom") &&
         runtime_present_adaptive_slots_request(slots)==0 && fg_output_parse_target(target)>0;
 }
+/* Fixed 3x/4x profiles need time for every sibling's measured GPU interval.
+ * Only an absent override selects this extra lead. Preserve the historical
+ * exact-2/otherwise-1 rule for EVERY explicit value, including empty/invalid.
+ * The getter latches this once; reservation still selects actual future API
+ * entries and never changes an existing job's deadline or simulation anchor. */
+static inline unsigned fg_output_lead_refreshes(const char *value, const char *mode,
+        const char *engine, const char *slots, const char *target, const char *real_cap) {
+    if (value) return !strcmp(value,"2") ? 2u : 1u;
+    return fg_output_timeline_selected(mode,engine,slots,target) &&
+        real_cap && !strcmp(real_cap,"30") &&
+        (!strcmp(target,"90") || !strcmp(target,"120")) ? 2u : 1u;
+}
 /* Explicit 0 remains a diagnostic opt-out; absent enables only the selected
  * Lab profiles. Invalid values never silently request a different policy. */
 static inline int fg_output_timeline_request(const char *value) {
