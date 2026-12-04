@@ -8243,7 +8243,7 @@ static void pres_display_result(const vk_present_fence_entry *entry, vk_present_
         }
         if (n->results == 300) {
             vk_present_cadence_percentile p = vk_present_cadence_percentiles(n);
-            LOGV("window present-fence cadence, last 300 results: immutable interval 1/2/>2/legacy=%llu/%llu/%llu/%llu signaled/missing=%llu/%llu pairs=%llu missing-pairs=%llu boundary=%llu history-lost=%llu repeated/reversed=%llu/%llu; interval min/mean/max=%.3f/%.3f/%.3fms p50/p95/p99=%.3f/%.3f/%.3fms samples=%u/%llu sample-overflow=%llu; apply-late=%llu worst=%.3fms; fence-before-desired=%llu >=refresh-late=%llu worst=%.3fms (framework present-fence signals, NOT guaranteed hardware scanout)",
+            FG_STATUS_LOG("window present-fence cadence, last 300 results: immutable interval 1/2/>2/legacy=%llu/%llu/%llu/%llu signaled/missing=%llu/%llu pairs=%llu missing-pairs=%llu boundary=%llu history-lost=%llu repeated/reversed=%llu/%llu; interval min/mean/max=%.3f/%.3f/%.3fms p50/p95/p99=%.3f/%.3f/%.3fms samples=%u/%llu sample-overflow=%llu; apply-late=%llu worst=%.3fms; fence-before-desired=%llu >=refresh-late=%llu worst=%.3fms (framework present-fence signals, NOT guaranteed hardware scanout)",
                  (unsigned long long)n->interval1, (unsigned long long)n->interval2,
                  (unsigned long long)n->other, (unsigned long long)n->legacy,
                  (unsigned long long)n->signaled, (unsigned long long)n->missing, (unsigned long long)n->pairs,
@@ -8254,7 +8254,7 @@ static void pres_display_result(const vk_present_fence_entry *entry, vk_present_
                  (unsigned long long)n->pairs, (unsigned long long)n->sample_lost,
                  (unsigned long long)n->apply_late, n->worst_apply_late_ns / 1e6,
                  (unsigned long long)n->before_desired, (unsigned long long)n->late_refresh, n->worst_late_ns / 1e6);
-            LOGV("window present-fence interval bins ms [<12.5,12.5-20.9,20.9-29,29-37.5,37.5-45.8,>=45.8]: all=%llu/%llu/%llu/%llu/%llu/%llu; adjacent immutable interval2=%llu/%llu/%llu/%llu/%llu/%llu (only adjacent transaction IDs, no callback-order or missing-fence substitution; always on for AHB, independent of AUTO/FT)",
+            FG_STATUS_LOG("window present-fence interval bins ms [<12.5,12.5-20.9,20.9-29,29-37.5,37.5-45.8,>=45.8]: all=%llu/%llu/%llu/%llu/%llu/%llu; adjacent immutable interval2=%llu/%llu/%llu/%llu/%llu/%llu (only adjacent transaction IDs, no callback-order or missing-fence substitution; always on for AHB, independent of AUTO/FT)",
                  (unsigned long long)n->bins[0], (unsigned long long)n->bins[1], (unsigned long long)n->bins[2],
                  (unsigned long long)n->bins[3], (unsigned long long)n->bins[4], (unsigned long long)n->bins[5],
                  (unsigned long long)n->interval2_bins[0], (unsigned long long)n->interval2_bins[1], (unsigned long long)n->interval2_bins[2],
