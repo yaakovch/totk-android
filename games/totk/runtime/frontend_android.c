@@ -1780,6 +1780,18 @@ __attribute__((unused)) static void android_package_name(const char *private_fil
     *end = 0; char *start = strrchr(copy, '/');
     snprintf(out, n, "%s", start ? start + 1 : copy);
 }
+/* Temporary diagnostic APKs only. Ordinary builds omit the macro. Developer
+ * environment values, including an empty value or explicit opt-out, always win;
+ * the existing mirror remains the sole implementation and owns its overhead. */
+static void android_lab_logcat_diagnostic(void) {
+#if defined(TOTK_FG_LAB_DIAG_LOGCAT) && TOTK_FG_LAB_DIAG_LOGCAT == 1
+    if (getenv("TOTK_LOGCAT") != NULL ||
+            !fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),getenv("TOTK_FRAMEGEN_ENGINE"),
+                getenv("TOTK_FG_ADAPTIVE_SLOTS"),getenv("TOTK_FG_OUTPUT_HZ"))) return;
+    if (setenv("TOTK_LOGCAT","1",0)==0)
+        fprintf(stderr,"[totk-lab-diagnostic] TOTK_FG_LAB_DIAG_LOGCAT=1: selected output profile enables existing logcat mirror; process only, timing evidence excluded\n");
+#endif
+}
 static int start_game(const ANativeActivity *a) {
     /* The game data folder comes first, before the log that lives in it: the launcher's choice (settings.env
        TOTK_DATA_DIR, always written by this version's launcher), validated for its kind (android_storage.h). Without
@@ -1830,6 +1842,7 @@ static int start_game(const ANativeActivity *a) {
     fprintf(stderr, "[totk-app] TOTK_PAUSE_ON_DISPLAY_OFF requested=%s enabled=%d (awake public external presentation outputs bypass built-in-owner sleep)\n",
             display_pause ? display_pause : "unset", !display_pause || strcmp(display_pause, "0") != 0);
     gpu_profile_identity(a);
+    android_lab_logcat_diagnostic(); /* after both environment files; diagnostic APKs only */
     log_mirror_start();   /* TOTK_LOGCAT is final now */
     live_ctl_start();     /* after totk.env: its values are the launch values a live "unset" returns to */
     thread_sampler_start();
