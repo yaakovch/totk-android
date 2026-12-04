@@ -83,6 +83,9 @@ class SettingsTests(unittest.TestCase):
         strings = (SOURCE.parent / 'Strings.java').read_text()
         label = strings[strings.index('    static String latencyConstraint('):
                         strings.index('    static final String NEEDS_UPSCALER')]
+        # Execute the production profile labels too: source-game FPS and target-output FPS must not be confused.
+        label += strings[strings.index('    static String optionLabel('):
+                         strings.index('    /** Short value for the home screen summaries. */')]
         labels = cls.classes / 'Strings.java'
         labels.write_text('package com.aure.totk.setup;\nfinal class Strings {\n'
                           'static final String LOCKED_FRAMEGEN = "Set by frame generation";\n' + label + '}\n')
@@ -152,7 +155,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.values(self.run_probe('stored frame_rate=40 frame_gen=on')[0])['frame_rate'], '30')
         forty, generated = map(self.values, self.run_probe('set frame_gen=on frame_rate=40',
                                                          'set frame_rate=40 frame_gen=on'))
-        self.assertEqual((forty['frame_rate'], forty['frame_gen']), ('40', 'off'))
+        self.assertEqual((forty['frame_rate'], forty['frame_gen']), ('30', 'on'))
         self.assertEqual((generated['frame_rate'], generated['frame_gen']), ('30', 'on'))
         self.assertEqual(self.run_probe('latency frame_rate=40', 'latency frame_rate=30',
                                        'latency frame_rate=60', 'latency frame_gen=on'),
@@ -195,7 +198,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.run_probe('envset en-GB frame_rate=unlimited frame_gen=on'),
                          self.run_probe('env en-GB frame_gen=on'))
         self.assertEqual(self.run_probe('envset en-GB frame_gen=on frame_rate=unlimited'),
-                         self.run_probe('env en-GB frame_rate=unlimited'))
+                         self.run_probe('env en-GB frame_gen=on'))
         values = map(self.values, self.run_probe('step frame_rate 1 frame_rate=unlimited',
                                                 'step frame_rate -1', 'step frame_rate -1 frame_rate=unlimited'))
         self.assertEqual([v['frame_rate'] for v in values], ['30', 'unlimited', '60'])
@@ -526,7 +529,74 @@ class SettingsTests(unittest.TestCase):
                 if other_rate == str(real_cap):
                     continue
                 changed = self.values(self.run_probe(f'set frame_gen={mode} frame_rate={other_rate}')[0])
-                self.assertEqual((changed['frame_gen'], changed['frame_rate']), ('off', other_rate))
+                self.assertEqual((changed['frame_gen'], changed['frame_rate']), (mode, str(real_cap)))
+
+    def test_frame_output_profiles_migrate_existing_settings_without_a_duplicate_preference(self):
+        profiles = [('native' + rate, 'off', rate) for rate in ('30', '40', '60', 'unlimited')]
+        profiles += [(mode, mode, '60' if mode == 'adaptive' else '30')
+                     for mode in ('on', 'qcom2x', 'qcom3x', 'qcom4x', 'adaptive')]
+        for profile, generation, rate in profiles:
+            with self.subTest(profile=profile):
+                legacy = f'frame_rate={rate} frame_gen={generation} frame_gen_target=73'
+                before = self.run_probe('output ' + legacy)[0].split('|')
+                selected = self.values(self.run_probe(f'set frame_gen_target=73 frame_output={profile}')[0])
+                self.assertEqual(before[0], profile)
+                self.assertEqual((selected['frame_gen'], selected['frame_rate']), (generation, rate))
+                self.assertNotIn('frame_output', selected, 'a derived selector must not become a second stored truth')
+                serialized = ' '.join(f'{key}={value}' for key, value in selected.items())
+                self.assertEqual(self.run_probe('output ' + serialized)[0].split('|'), before)
+                keys = before[-1].split(',')
+                self.assertEqual(keys, ['frame_output'] + (['frame_gen_target'] if profile == 'adaptive' else [])
+                                 + ['render_res', 'latency', 'gpu_feed'])
+                self.assertNotIn('frame_rate', keys)
+                self.assertNotIn('frame_gen', keys)
+
+    def test_every_frame_output_transition_applies_a_complete_profile(self):
+        profiles = [('native' + rate, 'off', rate) for rate in ('30', '40', '60', 'unlimited')]
+        profiles += [(mode, mode, '60' if mode == 'adaptive' else '30')
+                     for mode in ('on', 'qcom2x', 'qcom3x', 'qcom4x', 'adaptive')]
+        # All 81 transitions must write the destination's complete environment with no stale FG/timing keys.
+        expected = self.run_probe(*(f'envsoc QCS8550 en-GB frame_rate={rate} frame_gen={mode} frame_gen_target=73 '
+                                   'render_res=960x540 overlay=full console_mode=docked native_hud=off'
+                                   for _, mode, rate in profiles))
+        commands, destinations = [], []
+        for source, _, _ in profiles:
+            for index, (destination, _, _) in enumerate(profiles):
+                commands.append('envsetsoc QCS8550 en-GB frame_gen_target=73 render_res=960x540 overlay=full '
+                                f'console_mode=docked native_hud=off frame_output={source} frame_output={destination}')
+                destinations.append(index)
+        for actual, destination in zip(self.run_probe(*commands), destinations):
+            self.assertEqual(actual, expected[destination])
+
+    def test_generated_profiles_cannot_be_disabled_by_an_unrelated_game_rate_edit(self):
+        for mode in ('on', *MULTI_FRAMEGEN):
+            cap = '60' if mode == 'adaptive' else '30'
+            commands = [f'set frame_output={mode} frame_rate={rate}' for rate in ('30', '40', '60', 'unlimited')]
+            for result in map(self.values, self.run_probe(*commands)):
+                self.assertEqual((result['frame_gen'], result['frame_rate']), (mode, cap))
+            explicit = self.values(self.run_probe(f'set frame_output={mode} frame_output=native40')[0])
+            self.assertEqual((explicit['frame_gen'], explicit['frame_rate']), ('off', '40'))
+
+    def test_frame_output_choice_cycle_and_adaptive_target_labels(self):
+        profiles = ['native30', 'native40', 'native60', 'nativeunlimited', 'on', 'qcom2x', 'qcom3x', 'qcom4x', 'adaptive']
+        for index, profile in enumerate(profiles):
+            initial = self.values(self.run_probe(f'set frame_output={profile}')[0])
+            args = ' '.join(f'{key}={value}' for key, value in initial.items())
+            for direction in (-1, 1):
+                stepped = self.values(self.run_probe(f'step frame_output {direction} {args}')[0])
+                resulting = self.run_probe('output ' + ' '.join(f'{k}={v}' for k, v in stepped.items()))[0].split('|')[0]
+                self.assertEqual(resulting, profiles[(index + direction) % len(profiles)])
+        outputs = self.run_probe(*(f'output frame_gen=adaptive frame_gen_target={target}' for target in range(30, 121)))
+        for target, result in zip(range(30, 121), outputs):
+            profile, name, game, hint, explanation, keys = result.split('|')
+            self.assertEqual((profile, name, game), ('adaptive', f'Adaptive → {target} fps', f'up to {min(60, target)} fps'))
+            self.assertIn(f'toward {target} total fps', explanation)
+            self.assertIn(f'Game up to {min(60, target)} fps', hint)
+            self.assertIn('frame_gen_target', keys)
+        _, name, game, hint, explanation, _ = self.run_probe('output frame_gen=qcom4x')[0].split('|')
+        self.assertEqual((name, game), ('120 fps · Thor 4×', 'up to 30 fps'))
+        self.assertIn('30 real + up to 90 generated fps', hint)
+        self.assertIn('toward 120 total fps', explanation)
 
     def test_adaptive_target_accepts_all_integer_targets_and_only_canonical_values(self):
         targets = tuple(str(n) for n in range(30, 121))
@@ -647,7 +717,7 @@ class SettingsTests(unittest.TestCase):
     def test_option_rules(self):
         sixty, generated, back = map(self.values, self.run_probe('set frame_gen=on frame_rate=60', 'set frame_rate=60 frame_gen=on',
                                                                   'set frame_rate=60 frame_rate=30'))
-        self.assertEqual((sixty['frame_rate'], sixty['frame_gen']), ('60', 'off'))
+        self.assertEqual((sixty['frame_rate'], sixty['frame_gen']), ('30', 'on'))
         self.assertEqual((generated['frame_rate'], generated['frame_gen']), ('30', 'on'))
         self.assertEqual(back['frame_gen'], 'off')
         up, wrap, clamp, low = map(self.values, self.run_probe('step sharpness_fsr 1', 'step overlay_pos -1 overlay_pos=tl',

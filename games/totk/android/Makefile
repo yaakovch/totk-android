@@ -446,6 +446,7 @@ $(OUT)/fpsadaptivetest: $(TOTK)/runtime/test_fps_adaptive_runtime.c $(TOTK)/runt
 	@mkdir -p $(dir $@)
 	$(CC) $(HOSTTEST_FLAGS) -D_GNU_SOURCE -DGPU_VK -DTOTK_VK_TESTS -o $@ $(filter %.c,$^) -lm -lpthread
 $(OUT)/fpsadaptivetest: $(TOTK)/android/gfx/framegen_output.h
+$(OUT)/fpsadaptivetest: $(TOTK)/android/gfx/framegen_status_log.h
 fps60patchtest: $(OUT)/fps60patchtest
 $(OUT)/fps60patchtest: $(TOTK)/runtime/test_v143_fps60_patch_table.c $(TOTK)/runtime/game_patches_v143.c $(TOTK)/runtime/game_patches.h $(TOTK)/runtime/runtime.h
 	@mkdir -p $(dir $@)
@@ -519,6 +520,7 @@ $(OUT)/framegenoutputtest: $(TOTK)/android/gfx/test_framegen_output.c $(TOTK)/an
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $< -lm
 $(OUT)/framegenadaptivetest: $(TOTK)/android/gfx/framegen_output.h
+$(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkframegenpreparedtest): $(TOTK)/android/gfx/framegen_status_log.h
 $(OUT)/framegenadaptivepresenttest: $(TOTK)/android/gfx/test_framegen_adaptive_present.c $(TOTK)/android/gfx/framegen_adaptive_present.h
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $<

@@ -180,6 +180,10 @@ void vk_overlay_text(vk_overlay_panel *p, uint64_t now_ns) {
     key.fg.engine = p->engine;
     if (generating) {
         key.fg.method = p->method; key.fg.state = p->state;
+        /* Backend readiness alone does not establish that generation happened.
+         * 0=unknown window, 1=no generated handoffs, 2=actual generated handoffs. */
+        key.fg.output = p->generated_window_shown == UINT64_MAX ? 0 :
+            p->generated_window_shown ? 2 : 1;
         key.fg.cooldown = p->state == VK_OVERLAY_FG_COOLDOWN ? count_key(p->cooldown) : 0;
         key.fg.fallback = (p->engine == VK_OVERLAY_FG_QCOM || p->engine == VK_OVERLAY_FG_LSFG) && p->fallback;
         if (p->engine == VK_OVERLAY_FG_LSFG && !key.fg.fallback) {
@@ -218,9 +222,9 @@ void vk_overlay_text(vk_overlay_panel *p, uint64_t now_ns) {
         if (key.rate.real == -1) { memcpy(a, " --.-", 6); memcpy(c, " --.-", 6); }
         if (key.rate.shown == -1) memcpy(b, " --.-", 6);
         memcpy(p->mode_text, p->handheld ? "HH" : "DK", 3);
-        if (key.rate.compact && generating) snprintf(line, sizeof line, "FPS %s->%s", a, b);
+        if (key.rate.compact && generating) snprintf(line, sizeof line, "REAL %s OUT %s", a, b);
         else if (key.rate.compact) snprintf(line, sizeof line, "FPS %s", a);
-        else if (generating) snprintf(line, sizeof line, "FPS %s->%s %sMS %s", a, b, c, p->mode_text);
+        else if (generating) snprintf(line, sizeof line, "REAL %s OUT %s %sMS %s", a, b, c, p->mode_text);
         else snprintf(line, sizeof line, "FPS %s %sMS %s", a, c, p->mode_text);
         label(p, p->text, line);
     }
@@ -255,19 +259,20 @@ void vk_overlay_text(vk_overlay_panel *p, uint64_t now_ns) {
             case VK_OVERLAY_FG_COOLDOWN:
                 count4(a, key.fg.cooldown); snprintf(state, sizeof state, "COOLDOWN%s", a); break;
             case VK_OVERLAY_FG_REFUSED: memcpy(state, "REFUSED", 8); break;
-            default: memcpy(state, "ACTIVE", 7); break;
+            default: snprintf(state,sizeof state,"%s",key.fg.output == 2 ? "ACTIVE" :
+                key.fg.output == 1 ? "NO GEN" : "READY"); break;
         }
         snprintf(line, sizeof line, "FG %s %s %s", engine, method, state); label(p, p->fg_text, line);
     }
     if (!p->display_key_valid || memcmp(&key.gpu, &old->gpu, sizeof key.gpu)) {
-        char shown[8], expected[8]; count4(shown, key.gpu.shown); count4(expected, key.gpu.expected);
+        char shown[8]; count4(shown, key.gpu.shown);
         if (key.gpu.real != -1) {
             decimal(a, key.gpu.real);
             if (key.gpu.paired) {
                 decimal(b, key.gpu.incremental); decimal(c, key.gpu.budget);
-                snprintf(line, sizeof line, "GPU %s+%s/%sMS GEN %s/%s", a, b, c, shown, expected);
-            } else snprintf(line, sizeof line, "GPU %sMS GEN %s/%s", a, shown, expected);
-        } else snprintf(line, sizeof line, "GEN %s/%s", shown, expected);
+                snprintf(line, sizeof line, "GPU %s+%s/%sMS GEN/S%s", a, b, c, shown);
+            } else snprintf(line, sizeof line, "GPU %sMS GEN/S%s", a, shown);
+        } else snprintf(line, sizeof line, "GEN/S%s", shown);
         label(p, p->gpu_text, line);
     }
     if (!p->display_key_valid || memcmp(&key.compile, &old->compile, sizeof key.compile)) {

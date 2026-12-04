@@ -2,8 +2,10 @@
 
 # TotK FG Lab — experimental AYN Thor fork
 
-This fork adds selectable **1× / Off, original 2×, Thor 2× / 3× / 4×, and Adaptive
-Thor with any integer output target from 30 to 120 fps**. The new modes use the
+This fork adds one **Frame output** control with **Native 30 / 40 / 60 / Unlimited,
+Original 30 → 60, Thor 30 → 60 / 90 / 120, and Adaptive Thor with any integer output
+target from 30 to 120 fps**. The profiles keep the real game-frame cap and the
+combined output target together, so separate switches cannot conflict. The Thor modes use the
 existing Qualcomm generator with bounded output and real-frame pacing policies.
 
 Read [the feature and installation guide](docs/thor-frame-generation.md) and

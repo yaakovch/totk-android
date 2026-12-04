@@ -9,7 +9,7 @@ enum { VK_OVERLAY_PAD = 2, VK_OVERLAY_ROW_H = 11, VK_OVERLAY_CELL_W = 6, VK_OVER
        VK_OVERLAY_PLAIN_COLS = sizeof("9999x9999->9999x9999 BILIN+BILIN") - 1,
        VK_OVERLAY_COLS = sizeof("GPU 999.9+999.9/999.9MS GEN 9999/9999") - 1,
        /* TOTK_OVERLAY=fps: the frame rate only, one row and no graph. */
-       VK_OVERLAY_COMPACT_COLS = sizeof("FPS 999.9") - 1, VK_OVERLAY_COMPACT_FG_COLS = sizeof("FPS 999.9->999.9") - 1,
+       VK_OVERLAY_COMPACT_COLS = sizeof("FPS 999.9") - 1, VK_OVERLAY_COMPACT_FG_COLS = sizeof("REAL 999.9 OUT 999.9") - 1,
        VK_OVERLAY_W = VK_OVERLAY_COLS * VK_OVERLAY_CELL_W + 2 * VK_OVERLAY_PAD,
        VK_OVERLAY_GRAPH = VK_OVERLAY_W - 2 * VK_OVERLAY_PAD, VK_OVERLAY_GRAPH_H = 12,
        VK_OVERLAY_MAX_ROWS = 10, VK_OVERLAY_MAX_H = 2 * VK_OVERLAY_PAD + VK_OVERLAY_MAX_ROWS * VK_OVERLAY_ROW_H + VK_OVERLAY_GRAPH_H,
@@ -43,7 +43,7 @@ typedef struct {
 typedef struct {
     struct { int real, shown, ms, handheld, framegen, compact; } rate;
     struct { unsigned rw, rh, ow, oh, game, host, arrow; } resolution;
-    struct { unsigned engine, method, state, cooldown, fallback, major, minor, performance; } fg;
+    struct { unsigned engine, method, state, cooldown, fallback, major, minor, performance, output; } fg;
     struct { int real, incremental, budget, paired; unsigned shown, expected; } gpu;
     struct { int ms; unsigned count; } compile;
     struct { int power, input, temperature; } power;
@@ -105,9 +105,10 @@ typedef struct {
 int vk_overlay_configure(vk_overlay_panel *p, uint32_t output_w, uint32_t output_h,
                          int framegen, int power, const char *position);
 void vk_overlay_note(vk_overlay_panel *p, uint64_t now_ns);
-/* Every handoff counts as displayed; only non-generated handoffs count as real frames. */
+/* Every successful app handoff counts toward OUT; only non-generated handoffs
+ * count toward REAL. These are app submissions, not physical scanout proof. */
 void vk_overlay_note_frame(vk_overlay_panel *p, uint64_t now_ns, int generated);
-/* All labels refresh at most once per second. GEN counts synthetic/real handoffs in the trailing
+/* All labels refresh at most once per second. GEN/S counts synthetic handoffs in the trailing
    second, independently of refresh stalls, engine state changes and diagnostic-counter resets.
    A window exceeding the retained timestamp capacity is unknown, not a truncated count.
    COMPILE shows synchronous last-second event count and total cost, with its row always reserved.

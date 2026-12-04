@@ -11,6 +11,8 @@ import java.util.Map;
  *    stored k=v...                 the values after loading this store (invalid entries fall back)
  *    storedsoc soc k=v...          stored values with chip-default migration
  *    stored101 soc k=v...          stored values plus typed 1.0.1 preference metadata
+ *    output k=v...                derived profile, labels and visible Performance keys for a stored map
+ *    outputset k=v...             same after sequential edits, used to exercise atomic profile transitions
  *    set k=v...                    defaults, then Settings.set for each pair in order; prints the values
  *    step key dir k=v...           Settings.step(key, dir) on a store; prints the values
  *    preset k=v...                 Settings.preset()
@@ -44,6 +46,11 @@ public final class SettingsProbe {
         for (Map.Entry<String, String> e : settings.values().entrySet()) out.append(out.length() == 0 ? "" : " ").append(e.getKey()).append('=').append(e.getValue());
         return out.toString();
     }
+    private static String output(Settings settings) {
+        return settings.get("frame_output") + "|" + Strings.frameOutputName(settings) + "|" + Strings.gameFrameRate(settings)
+                + "|" + Strings.frameOutputHint(settings) + "|" + Strings.frameOutputText(settings)
+                + "|" + String.join(",", settings.performanceKeys());
+    }
     public static void main(String[] args) throws Exception {
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         for (String line; (line = in.readLine()) != null;) {
@@ -51,6 +58,12 @@ public final class SettingsProbe {
             String answer;
             switch (w[0]) {
                 case "stored": answer = dump(new Settings(pairs(w, 1), null)); break;
+                case "output": answer = output(new Settings(pairs(w, 1), null)); break;
+                case "outputset": {
+                    Settings s = new Settings(null, null);
+                    for (Map.Entry<String, String> e : pairsInOrder(w, 1)) s.set(e.getKey(), e.getValue());
+                    answer = output(s); break;
+                }
                 case "storedsoc": answer = dump(new Settings(pairs(w, 2), w[1])); break;
                 case "stored101": {
                     Map<String, Object> stored = new HashMap<>(pairs(w, 2));

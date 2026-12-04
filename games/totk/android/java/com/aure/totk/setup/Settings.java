@@ -61,6 +61,10 @@ final class Settings {
         new Option("motion", CONTROLS, "on", "on", "off"),
         new Option("game_language", CONTROLS, "auto", LANGUAGES),
     };
+    /** The one user-facing frame policy. Derived from the legacy stored fields, never saved separately:
+     * an update cannot create two contradictory sources of truth or reset an existing player's choice. */
+    private static final Option FRAME_OUTPUT = new Option("frame_output", PERFORMANCE, "native30",
+            "native30", "native40", "native60", "nativeunlimited", "on", "qcom2x", "qcom3x", "qcom4x", "adaptive");
 
     private static final String[] PRESET_KEYS = {"frame_rate", "frame_gen", "render_res", "latency", "upscaler", "aa", "shadows"};
     /** Rows follow PRESETS, columns PRESET_KEYS; null = not part of that preset (Smooth: latency is set by frame generation).
@@ -118,12 +122,23 @@ final class Settings {
     }
 
     static Option option(String key) {
+        if (key.equals("frame_output")) return FRAME_OUTPUT;
         for (Option option : OPTIONS) if (option.key.equals(key)) return option;
         throw new IllegalArgumentException(key);
     }
     Map<String, String> values() { return values; }
-    String get(String key) { return values.get(option(key).key); }
+    String get(String key) {
+        if (key.equals("frame_output")) return frameGenerationEnabled() ? get("frame_gen") : "native" + get("frame_rate");
+        return values.get(option(key).key);
+    }
     int number(String key) { return Integer.parseInt(get(key)); }
+
+    /** The target is a control only in Adaptive. Other modes own their source and output rates together. */
+    String[] performanceKeys() {
+        return adaptiveFrameGeneration()
+                ? new String[]{"frame_output", "frame_gen_target", "render_res", "latency", "gpu_feed"}
+                : new String[]{"frame_output", "render_res", "latency", "gpu_feed"};
+    }
 
     boolean frameGenerationEnabled() { return !"off".equals(get("frame_gen")); }
     boolean qcomFrameGeneration() { return get("frame_gen").startsWith("qcom") || adaptiveFrameGeneration(); }
@@ -141,14 +156,23 @@ final class Settings {
     private void normalizeFrameGeneration() {
         if (frameGenerationEnabled()) values.put("frame_rate", String.valueOf(frameGenerationRealCap()));
     }
-    /** A fixed multiplier uses a 30 fps producer cap; adaptive allows up to 60 real fps.
-     * Selecting an incompatible game rate turns generation off. Invalid values are ignored. */
+    /** A frame-output choice changes both stored fields atomically. Legacy callers may still set frame_rate,
+     * but it cannot silently turn generation off: the active profile owns that rate until Native is selected. */
     void set(String key, String value) {
         Option option = option(key);
         if (!option.valid(value)) return;
+        if (key.equals("frame_output")) {
+            if (value.startsWith("native")) {
+                values.put("frame_gen", "off");
+                values.put("frame_rate", value.substring("native".length()));
+            } else {
+                values.put("frame_gen", value);
+                normalizeFrameGeneration();
+            }
+            return;
+        }
+        if (key.equals("frame_rate") && frameGenerationEnabled()) return;
         values.put(key, value);
-        if (key.equals("frame_rate") && frameGenerationEnabled()
-                && !value.equals(String.valueOf(frameGenerationRealCap()))) values.put("frame_gen", "off");
         if (key.equals("frame_gen")) normalizeFrameGeneration();
     }
     /** The neighbouring value of a choice (wrapping), or the slider moved by step and clamped. */

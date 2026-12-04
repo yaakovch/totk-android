@@ -292,6 +292,9 @@ static void generation_window_tests(void) {
     CHECK(p.generated_window_shown==0&&p.generated_window_expected==30&&
         fabs(p.fps-30)<.001&&fabs(p.real_fps-30)<.001,
         "map/loading real-only output reports0/30 with30->30");
+    CHECK(strstr(p.text,"REAL  30.0 OUT  30.0")&&strstr(p.fg_text,"NO GEN")&&
+        strstr(p.gpu_text,"GEN/S   0"),
+        "backend-ready real-only output is labeled explicitly and cannot claim active generation");
     vk_overlay_text(&p,base+16*second);
     CHECK(!p.generated_window_shown&&!p.generated_window_expected&&!p.fps,
         "empty trailing second excludes the exact old boundary and clears stale GEN/FPS");
@@ -313,11 +316,13 @@ static void cpu_tests(void) {
     vk_overlay_text(&p,t);
     CHECK(fabs(p.mean_ms-319.333333/6)<.00001&&fabs(p.fps-6000/319.333333)<.00001,"mean/FPS from handoff intervals");
     CHECK(p.counters.graph_appends==6,"one graph append per valid interval");
+    static const uint8_t real_glyphs[4][7]={{30,17,17,30,20,18,17},{31,16,16,30,16,16,31},
+        {14,17,17,31,17,17,17},{16,16,16,16,16,16,31}};
     static const uint8_t fps_glyphs[3][7]={{31,16,16,30,16,16,16},{30,17,17,30,16,16,16},{15,16,16,14,1,1,30}};
     uint32_t raster[VK_OVERLAY_W*VK_OVERLAY_MAX_H];
     vk_overlay_raster(&p,1,raster);
-    unsigned fps_bad=fixed_glyph_mismatches(raster,p.layout.width,2,2,fps_glyphs,3);
-    CHECK(!fps_bad,"FPS glyphs and empty cell are exact (%u mismatches)",fps_bad);
+    unsigned fps_bad=fixed_glyph_mismatches(raster,p.layout.width,2,2,real_glyphs,4);
+    CHECK(!fps_bad,"REAL glyphs and empty cell are exact (%u mismatches)",fps_bad);
     unsigned gap_bad=0;
     for(unsigned y=9;y<13;y++)for(unsigned x=2;x<p.layout.width-2;x++)
         gap_bad+=raster[(size_t)y*p.layout.width+x]!=COLOR(12,12,16);
@@ -799,7 +804,8 @@ static void rotation_pixel_tests(int expected_mode) {
             if (recorded && panel.layout.graph_w) CHECK(panel.graph_count==panel.layout.graph_w && panel.graph_next>0 &&
                 panel.graph_next<panel.layout.graph_w,
                 "rotation case %u turn %u exercises both wrapped graph copy regions",c,rotation);
-            if (recorded && expected_mode==1) CHECK(panel.layout.rows==1 && !panel.layout.graph_w && !strncmp(panel.text,"FPS ",4),
+            if (recorded && expected_mode==1) CHECK(panel.layout.rows==1 && !panel.layout.graph_w &&
+                !strncmp(panel.text,panel.layout.framegen ? "REAL " : "FPS ",panel.layout.framegen ? 5 : 4),
                 "rotation case %u turn %u fps mode is the one-row rate panel without a graph",c,rotation);
             vk_barrier_all(cb); region.bufferOffset=readback_offset;
             vkCmdCopyImageToBuffer(cb,image,VK_IMAGE_LAYOUT_GENERAL,readback,1,&region);

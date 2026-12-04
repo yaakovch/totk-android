@@ -8,20 +8,25 @@ The fork's changes are not a claim of upstream endorsement or device qualificati
 
 ## What you can select
 
-Open **Graphics → Performance → Frame generation**.
+Open **Graphics → Performance → Frame output**. This one control owns both the
+game-frame policy and the generation policy. There is no separate frame-rate
+switch that can accidentally disable the selected generation mode.
 
 | Menu choice | Real game-frame ceiling | Generated-frame ceiling | Output target |
 | --- | --- | --- | --- |
-| **1× / Off** | The selected game frame rate | None | Native game output |
-| **2× Original** | Existing fixed 30 fps policy | One intermediate frame | Existing 60 fps interpolation |
-| **2× Thor** | 30 fps | At most one predicted frame per real frame | Up to 60 fps |
-| **3× Thor** | 30 fps | At most two predicted frames per real frame | Up to 90 fps |
-| **4× Thor** | 30 fps | At most three predicted frames per real frame | Up to 120 fps |
-| **Adaptive Thor** | Up to 60 fps, reduced if the output target is lower | The count adapts to observed source intervals and output budget | Any whole-number target from 30 to 120 fps |
+| **Native 30 fps / Native 40 fps / Native 60 fps / Native unlimited** | The rate named in the profile | None | Real game frames only |
+| **60 fps · Original 2×** | Existing fixed 30 fps policy | One intermediate frame | Existing 60 fps interpolation |
+| **60 fps · Thor 2×** | 30 fps | At most one predicted frame per real frame | Up to 60 fps |
+| **90 fps · Thor 3×** | 30 fps | At most two predicted frames per real frame | Up to 90 fps |
+| **120 fps · Thor 4×** | 30 fps | At most three predicted frames per real frame | Up to 120 fps |
+| **Adaptive → target fps** | Up to 60 fps, reduced if the output target is lower | The count adapts to observed source intervals and output budget | Any whole-number target from 30 to 120 fps |
 
-For Adaptive, the next row, **Adaptive output target**, changes by one fps with
-the arrows or D-pad. The default is 120. Its value is remembered when you select
-another generation mode. It has no effect outside Adaptive.
+For Adaptive, an additional **Adaptive output target** row changes by one fps with the
+arrows or D-pad. The default is 120. Its value is remembered when you select
+another profile, and the row is hidden outside Adaptive. The details state the
+real game-frame cap separately from the combined real-plus-generated output
+target. A game cap of 60 in Adaptive therefore means that the game can produce up
+to 60 real frames; it does not change a 120 output target into a 60 output target.
 
 “4×” means up to four output pictures **including the real frame**, not four
 generated frames plus the real one. A game delivering 28 real fps in fixed 4×
@@ -31,8 +36,9 @@ a fixed multiplier.
 
 The generation modes are off by default. The original Smooth preset still
 selects the original 30 → 60 interpolation with its existing timing and settings.
-Changing the game frame rate to a value incompatible with the chosen generation
-mode turns generation off.
+Existing settings migrate to their matching combined profile. Switching to a
+Native profile explicitly turns generation off; changing the Adaptive target
+keeps Adaptive selected. The output profile is the only frame-policy control.
 
 ## Display cadence and performance
 
@@ -62,14 +68,23 @@ Missed or rejected generated pictures are dropped; they do not become queued
 work to be delivered later. Thermal limits, GPU contention and expensive scenes
 can all prevent the selected target from being reached.
 
-The application's game FPS counter is not proof of generated/displayed FPS.
-Use native diagnostics and Android display timestamps to distinguish real game
+The performance overlay separates **REAL** (real-frame handoffs) from **OUT**
+(all successful app handoffs, including generated frames). Its full panel reports
+**GEN/S**, the generated handoffs observed in the trailing one-second window.
+The selected target is not used as a measured rate. A ready generator with zero
+observed generated handoffs reports **NO GEN**; warmup, cooldown and refusal
+states retain their own labels. These are app presentation measurements, not
+proof that Android physically scanned out every submitted image.
+
+For selected Thor profiles, Android logcat's **TotkFG** tag records startup
+admission/refusal, Qualcomm warmup and existing periodic generation summaries.
+Use those diagnostics and Android display timestamps to distinguish real game
 frames, generated attempts, accepted presentation and physical display behavior.
 Visual review remains necessary for prediction artifacts and timing problems.
 
 ## Which engine it uses
 
-**Original 2×** preserves the existing camera/depth interpolation path.
+**60 fps · Original 2×** preserves the existing camera/depth interpolation path.
 The new **Thor** modes use the repository's existing Qualcomm/AFME prediction
 backend, not Lossless Scaling. Prediction estimates a later scene from earlier
 real scenes and composes the retained real HUD over it.
@@ -89,19 +104,21 @@ with a different adaptive generator.
 ## Install and first trial
 
 Use the **TotK FG Lab** APK, package **`com.aure.totk.test`**, version
-**`1.1.0-fg.1`**. This is a separate application from upstream's `com.aure.totk`.
+**`1.1.0-fg.2`**. This is a separate application from upstream's `com.aure.totk`.
 It uses its own private settings, saves and signing key. Keep the original
 installed; the lab APK is not an update for its package.
 
-1. Install the lab APK through Android's normal package installer.
-2. Complete the lab's setup using your own game dump. A separate app does not
+1. Install the lab APK through Android's normal package installer. If fg.1 is
+   already installed, install fg.2 as an update; do not uninstall the lab app.
+   The update uses the same package and signing key and keeps its private data.
+2. For a first lab install, complete its setup using your own game dump. A separate app does not
    automatically inherit the original app's private prepared game files.
 3. If you want an existing save, export it through the original app's Saves
    menu and import the exported copy into the lab. Keep that export as a backup.
 4. Set the Thor's main display to 120 Hz using its normal system controls.
-5. Start with **4× Thor** if you want a 30 fps game with a 120 fps output target,
-   or **Adaptive Thor**, target **120**, if you want the real game to vary up to
-   60 fps. Compare against **1× / Off** and **2× Original** in the same scene.
+5. Select **120 fps · Thor 4×** if you want a 30 fps game with a 120 fps output target,
+   or **Adaptive → target fps**, target **120**, if you want the real game to vary up to
+   60 fps. Compare against **Native 30 fps** and **60 fps · Original 2×** in the same scene.
 6. The new modes use **Handheld** and **Native HUD On** while active. The screen
    settings show these effective values; your previous choices return when you
    leave the experiment. The GPU feed option is inactive during generation.
@@ -149,9 +166,9 @@ TOTK_NATIVE_UI=1
 
 | Mode | `TOTK_FG_OUTPUT_HZ` | `TOTK_FG_REAL_CAP_HZ` |
 | --- | --- | --- |
-| 2× Thor | `60` | `30` |
-| 3× Thor | `90` | `30` |
-| 4× Thor | `120` | `30` |
+| Thor 30 → 60 (2×) | `60` | `30` |
+| Thor 30 → 90 (3×) | `90` | `30` |
+| Thor 30 → 120 (4×) | `120` | `30` |
 | Adaptive Thor | Selected integer `30`–`120` | `60` |
 
 The native parser requires canonical integers and fails closed on invalid values.

@@ -2,6 +2,7 @@
 #ifdef GPU_VK
 #include "../android/gfx/fps_auto_scene.h"
 #include "../android/gfx/framegen_output.h"
+#include "../android/gfx/framegen_status_log.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -195,12 +196,15 @@ static void configure(void) {
         reason="experimental multi-output requires TOTK_FG_ADAPTIVE_SLOTS=0; prepared scheduler remains unchanged";
     if (reason) {
         fprintf(stderr, "[adaptive] refused: %s; existing native policy retained\n", reason);
+        fg_status_logcat("[adaptive] refused: %s; existing native policy retained",reason);
         return;
     }
     output_hz=(unsigned)target;
     real_cap_hz=fg_output_real_cap((unsigned)cap,output_hz);
     max_children=fg_output_max_children((unsigned)cap,output_hz);
     selected = 1;
+    fg_status_logcat("[adaptive] enabled requested=%uHz real-cap=%uHz max-children=%u scheduler=legacy-multi-output; physical refresh, scene and GPU admission remain authoritative",
+        output_hz,real_cap_hz,max_children);
     fprintf(stderr, "[adaptive] enabled: physical-refresh pacing, strict <=60 real-frame release cap; phase from consumed post-selector simulation seconds at guest present, never render completion; native real UI; scene readiness and two-source warmup required; fade/LOD safety provisional pending device logs\n");
     if (target_option || cap_option)
         fprintf(stderr,"[framegen-output] experimental legacy multi-output requested=%uHz real-ceiling=%uHz max-children=%u; physical60/120 clock remains authoritative, arbitrary targets use mixed physical intervals; no sustained scanout guarantee\n",

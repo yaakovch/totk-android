@@ -151,12 +151,19 @@ int main(int argc, char **argv) {
             path = Path(directory) / 'probe.c'
             binary = Path(directory) / 'probe'
             path.write_text(source)
+            android = Path(directory) / 'android'
+            android.mkdir()
+            # The host exercises Android pacing, not Android's diagnostic sink.
+            (android / 'log.h').write_text(
+                '#define ANDROID_LOG_INFO 4\n'
+                'static inline int __android_log_write(int level,const char *tag,const char *line) '
+                '{ (void)level; (void)tag; (void)line; return 0; }\n')
             flags = [arg for name in ('CPPFLAGS', 'CFLAGS', 'LDFLAGS')
                      for arg in shlex.split(os.environ.get(name, ''))]
             result = subprocess.run([
                 *compiler, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-D_GNU_SOURCE',
                 '-D__ANDROID__', '-DTOTK_ANDROID_APP', '-DGPU_VK', '-DTOTK_GAME_V143=1',
-                '-I', str(GFX), '-I', str(RUNTIME), str(path), str(RUNTIME / 'fps_adaptive_runtime.c'),
+                '-I', directory, '-I', str(GFX), '-I', str(RUNTIME), str(path), str(RUNTIME / 'fps_adaptive_runtime.c'),
                 *flags, '-lm', '-pthread', '-o', str(binary)], capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             for real, target in ((30, 60), (30, 90), (30, 120), (60, 120), (60, 45), (60, 30)):

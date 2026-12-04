@@ -19,6 +19,7 @@
 #include "framegen_budget_lsfg.h"
 #include <math.h>
 #include "framegen_qcom_policy.h"
+#include "framegen_status_log.h"
 #include "framegen_job_trace.h"
 #include "framegen_dispatch_trace.h"
 #include "framegen_adaptive_defaults.h"
@@ -439,7 +440,7 @@ int vk_fg_enabled(void) {
         int expected = -1;
         if (atomic_compare_exchange_strong_explicit(&fg_config, &expected, on,
                                                     memory_order_relaxed, memory_order_relaxed)) {
-            if (reason) LOGV("framegen refused: %s", reason);
+            if (reason) FG_STATUS_LOG("framegen refused: %s", reason);
             if (on==5 && runtime_present_adaptive_slots_request(getenv("TOTK_FG_ADAPTIVE_SLOTS"))==1) {
                 atomic_store_explicit(&vk_fg_terminal_owned_active,1,memory_order_relaxed);
                 fg_adaptive_scheduler_selectors();
@@ -4042,7 +4043,7 @@ void vk_fg_stats(void) {
     if (++F.real == 300) {
         fg_profile_stats();
         fg_writer_stats();
-        if (vk_fg_interpolating()) LOGV("framegen %s last 300 real: synthesized=%llu skipped budget=%llu camera-cut=%llu history=%llu late=%llu inputs(boundary/chain/depth/capacity/structure/backoff)=%llu/%llu/%llu/%llu/%llu/%llu latency-added=%s%s",
+        if (vk_fg_interpolating()) FG_STATUS_LOG("framegen %s last 300 real: synthesized=%llu skipped budget=%llu camera-cut=%llu history=%llu late=%llu inputs(boundary/chain/depth/capacity/structure/backoff)=%llu/%llu/%llu/%llu/%llu/%llu latency-added=%s%s",
             lsfg ? "lsfg-present" : qcom ? "qcom-present" : "interp",
             (unsigned long long)F.generated_count,(unsigned long long)F.budget_skips,
             (unsigned long long)F.cuts,(unsigned long long)F.history_skips,(unsigned long long)F.late_skips,
@@ -4058,7 +4059,7 @@ void vk_fg_stats(void) {
         if (vk_fg_interpolating()) LOGV("framegen depth-range last 300 real: newly-accepted-pairs=%llu generated=%llu (independent source near/far, bounded smooth FOV, unchanged pose/aspect/extent/off-center cut guards)",
             (unsigned long long)F.depth_range_pairs,(unsigned long long)F.depth_range_generated);
         F.depth_range_pairs=F.depth_range_generated=0;
-        LOGV("framegen budget last 300 real: mode=%s ceiling=%.3f ms pre-skips missing/stale=%llu overload=%llu completion-skips missing=%llu overload=%llu",
+        FG_STATUS_LOG("framegen budget last 300 real: mode=%s ceiling=%.3f ms pre-skips missing/stale=%llu overload=%llu completion-skips missing=%llu overload=%llu",
             F.budget_override ? "fixed-override-incremental" : vk_fg_interpolating() ? "adaptive-total" : "legacy-incremental",
             F.budget_ms,(unsigned long long)F.budget_pre_skips[0],(unsigned long long)F.budget_pre_skips[1],
             (unsigned long long)F.budget_post_skips[0],(unsigned long long)F.budget_post_skips[1]);

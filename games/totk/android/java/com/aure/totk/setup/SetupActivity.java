@@ -1328,7 +1328,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         Widgets.Panel list = panel(80, listTop, 1040, 906 - listTop, false, 28, 28);
         List<String> keys = new ArrayList<>();
         switch (tab) {
-            case Settings.PERFORMANCE: keys.addAll(Arrays.asList("frame_rate", "frame_gen", "frame_gen_target", "render_res", "latency", "gpu_feed")); break;
+            case Settings.PERFORMANCE: keys.addAll(Arrays.asList(settings.performanceKeys())); break;
             case Settings.PICTURE: keys.addAll(Arrays.asList("upscaler", "sharpness", "aa", "shadows")); break;
             default:
                 keys.addAll(Arrays.asList("console_mode", "native_hud", "overlay", "overlay_pos"));
@@ -1361,7 +1361,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     /** One option row: a ‹ value › selector, or the sharpness slider bound to the current upscaler's value. */
     private void settingRow(LinearLayout parent, String key) {
         String labelKey = key.equals("sharpness") ? "sharpness_fsr" : key;
-        // Six Performance rows fit below the preset cards, including the one-fps adaptive target selector.
+        // At most five Performance rows: one frame policy, its adaptive-only target, and three tuning options.
         boolean performance = Settings.option(labelKey).tab.equals(Settings.PERFORMANCE);
         float gap = performance ? 6 : 18;
         Widgets.Row row = listRow(parent, "opt:" + key, Strings.optionLabel(labelKey), Strings.optionHint(labelKey), performance ? 72 : 92, gap);
@@ -1388,6 +1388,12 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     /** A setting changed: store it, rewrite settings.env, and update the visible rows, cards and detail in place. */
     private void changed() {
         SettingsStore.save(this, settings);
+        // Entering/leaving Adaptive adds/removes its target. render() retains the selected profile row by tag.
+        if (screen == Screen.GRAPHICS && tab.equals(Settings.PERFORMANCE)
+                && settingRows.containsKey("frame_gen_target") != settings.adaptiveFrameGeneration()) {
+            render();
+            return;
+        }
         refreshSettings();
     }
     private void refreshSettings() {
@@ -1406,12 +1412,14 @@ public final class SetupActivity extends Activity implements SetupService.Listen
             // Long lists (13 languages) get no pips: they would be wider than the value.
             int count = option.values.length <= 6 ? option.values.length : 0;
             ((Widgets.Selector) value).set(Strings.valueName(key, settings.get(key)), count, option.index(settings.get(key)));
-            if (key.equals("latency")) {
+            if (key.equals("frame_output")) {
+                ((Widgets.Selector) value).set(Strings.frameOutputName(settings), 0, option.index(settings.get(key)));
+                row.hint.setText(Strings.frameOutputHint(settings));
+            } else if (key.equals("latency")) {
                 row.dimmed(settings.latencyLocked());
                 row.hint.setText(settings.latencyLocked() ? Strings.latencyConstraint(settings) : Strings.optionHint(key));
             } else if (key.equals("frame_gen_target")) {
-                row.dimmed(!settings.adaptiveFrameGeneration());
-                row.hint.setText(settings.adaptiveFrameGeneration() ? Strings.optionHint(key) : "Select Adaptive Thor to use this target");
+                row.hint.setText(Strings.optionHint(key));
             } else if (key.equals("native_hud") || key.equals("console_mode")) {
                 row.dimmed(settings.qcomFrameGeneration());
                 if (settings.qcomFrameGeneration()) {
@@ -1427,7 +1435,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         for (Map.Entry<String, Widgets.PresetCard> e : presetCards.entrySet()) e.getValue().active(e.getKey().equals(preset));
         // D-pad: up from the first row lands on the preset in use, down from any card on the first row (geometry alone
         // picks whichever card happens to sit above the row's centre).
-        Widgets.Row first = settingRows.get("frame_rate");
+        Widgets.Row first = settingRows.get("frame_output");
         if (first != null && !presetCards.isEmpty()) {
             if (first.getId() == View.NO_ID) first.setId(View.generateViewId());
             Widgets.PresetCard active = presetCards.get(presetCards.containsKey(preset) ? preset : Settings.CUSTOM);
@@ -1504,11 +1512,22 @@ public final class SetupActivity extends Activity implements SetupService.Listen
             if (key.equals("sharpness")) key = settings.sharpnessKey() == null ? "sharpness_fsr" : settings.sharpnessKey();
             String value = settings.get(key);
             detailTitle.setText(Strings.optionLabel(key));
-            detailText.setText(key.equals("frame_gen") ? Strings.frameGenerationText(settings) : Strings.optionText(key));
+            detailText.setText(key.equals("frame_output") ? Strings.frameOutputText(settings)
+                    : key.equals("frame_gen") ? Strings.frameGenerationText(settings) : Strings.optionText(key));
             detailDiagram.setVisibility(Diagram.height(key) > 0 ? View.VISIBLE : View.GONE);
             detailDiagram.show(key, settings, SettingsStore.secondaryDisplay(this));
-            if (!Settings.option(key).tab.equals(Settings.CONTROLS)) fact(Strings.GPU_COST, new Widgets.Meter(this).set(cost(key, value)));
+            if (!key.equals("frame_output") && !Settings.option(key).tab.equals(Settings.CONTROLS))
+                fact(Strings.GPU_COST, new Widgets.Meter(this).set(cost(key, value)));
             switch (key) {
+                case "frame_output":
+                    fact("Game frame rate", Strings.gameFrameRate(settings));
+                    fact("Generated frames", !settings.frameGenerationEnabled() ? "Off"
+                            : settings.adaptiveFrameGeneration() ? "Variable · fills toward target"
+                            : "up to " + (settings.generatedOutputHz() - 30) + " fps");
+                    fact("Output target", settings.frameGenerationEnabled() ? "up to " + settings.generatedOutputHz() + " fps"
+                            : settings.get("frame_rate").equals("unlimited") ? "up to 120 real fps" : settings.get("frame_rate") + " real fps");
+                    if (settings.frameGenerationEnabled()) constraint = "Target includes real + generated frames. Actual output can be lower.";
+                    break;
                 case "frame_rate":
                     fact(Strings.WORKS_WITH, value.equals("30") ? "Fixed frame generation" : value.equals("60") ? "Native or Adaptive Thor" : "Frame generation off");
                     break;

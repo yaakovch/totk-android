@@ -7,6 +7,7 @@
 #include "framegen_qcom_policy.h"
 #include "vk_overlay.h"
 #include "framegen_dispatch_trace.h"
+#include "framegen_status_log.h"
 
 static _Atomic int requested=-1, refused;
 static _Atomic uint64_t refusals;
@@ -30,7 +31,7 @@ void vk_fg_qcom_refuse(const char *reason) {
     atomic_fetch_add_explicit(&refusals,1,memory_order_relaxed);
     if (fg_qcom_refuse(&refused)) {
         atomic_store_explicit(&refusal_reason,reason,memory_order_release);
-        LOGV("framegen qcom refused: %s (%s)",reason,adaptive_requested() ?
+        FG_STATUS_LOG("framegen qcom refused: %s (%s)",reason,adaptive_requested() ?
             "adaptive generation suspended; real-only, no camera fallback" :
             "permanent fallback to locked camera interpolation");
     }
@@ -450,7 +451,7 @@ static void *warm_worker(void *unused) {
     Q.warm_cpu_ns=monotonic_ns()-start;
     if (error!=GL_NO_ERROR) vk_fg_qcom_refuse("worker warmup GL extrapolation failed");
     else atomic_store_explicit(&Q.warmed,1,memory_order_release);
-    LOGV("framegen qcom warmup: worker AHB/EGL RGBA16F %ux%u complete=%d wall=%.3f ms extrapolate-call=%.3f ms (three private scratch AHBs; no render-thread wait)",
+    FG_STATUS_LOG("framegen qcom warmup: worker AHB/EGL RGBA16F %ux%u complete=%d wall=%.3f ms extrapolate-call=%.3f ms (three private scratch AHBs; no render-thread wait)",
         Q.warm_w,Q.warm_h,error==GL_NO_ERROR,Q.warm_cpu_ns/1e6,Q.warm_call_ns/1e6);
     pthread_mutex_unlock(&Q.mu); return NULL;
 }
@@ -859,9 +860,9 @@ void vk_fg_qcom_harvest(void) {
     }
 }
 void vk_fg_qcom_stats(void) {
-    if (!vk_fg_qcom_requested() || !Q.diag) return;
+    if (!vk_fg_qcom_requested() || (!Q.diag && !fg_status_selected())) return;
     if (atomic_load(&Q.worker_started) && !atomic_load_explicit(&Q.warmed,memory_order_acquire) && !atomic_load(&refused)) {
-        LOGV("framegen qcom last 300 real: warmup=pending camera=%d (worker owns context; no render-thread wait)",!adaptive_requested());
+        FG_STATUS_LOG("framegen qcom last 300 real: warmup=pending camera=%d (worker owns context; no render-thread wait)",!adaptive_requested());
         return;
     }
     pthread_mutex_lock(&Q.mu);
@@ -869,7 +870,7 @@ void vk_fg_qcom_stats(void) {
     memset(Q.policy.failures,0,sizeof Q.policy.failures); Q.policy.startup_ignored=Q.policy.cooldown_skips=0;
     pthread_mutex_unlock(&Q.policy_mu);
     const char *reason=atomic_load_explicit(&refusal_reason,memory_order_acquire);
-    LOGV("framegen qcom last 300 real: submitted=%llu refused=%llu missing-timing=%llu disjoint=%llu timeout=%llu imports=%llu GL mean/max=%.3f/%.3f ms native-fence-span=%.3f/%.3f ms charged=%.3f/%.3f ms samples=%llu AHB-copy mean/max=%.3f/%.3f ms samples=%llu late=%llu startup-ignored=%llu cooldown-skipped=%llu cooldown-left=%llu sustained-misses=%u fallback=%d reason=%s (copy in real; max(GL,native-fence-span) in incremental; fence span conservatively includes handoff/queue gaps)",
+    FG_STATUS_LOG("framegen qcom last 300 real: submitted=%llu refused=%llu missing-timing=%llu disjoint=%llu timeout=%llu imports=%llu GL mean/max=%.3f/%.3f ms native-fence-span=%.3f/%.3f ms charged=%.3f/%.3f ms samples=%llu AHB-copy mean/max=%.3f/%.3f ms samples=%llu late=%llu startup-ignored=%llu cooldown-skipped=%llu cooldown-left=%llu sustained-misses=%u fallback=%d reason=%s (copy in real; max(GL,native-fence-span) in incremental; fence span conservatively includes handoff/queue gaps)",
         (unsigned long long)Q.generated,(unsigned long long)atomic_exchange(&refusals,0),
         (unsigned long long)Q.missing,(unsigned long long)Q.disjoint,(unsigned long long)Q.timeout,
         (unsigned long long)Q.imports,Q.timed ? Q.sum_ms/Q.timed : NAN,Q.timed ? Q.max_ms : NAN,

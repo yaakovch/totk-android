@@ -30,6 +30,7 @@
 #include "../../runtime/fps_adaptive_runtime.h"
 #include "framegen_adaptive.h"
 #include "framegen_adaptive_plan.h"
+#include "framegen_status_log.h"
 #include "framegen_adaptive_present.h"
 #include "framegen_adaptive_slots.h"
 #include "framegen_adaptive_publication.h"
@@ -10332,7 +10333,7 @@ enqueue:
         }
         if (g_adaptive_stats.real==300) {
             double seconds=(g_adaptive_stats.last_ns-g_adaptive_stats.first_ns)/1e9;
-            LOGV("[adaptive] last300-real fps=%.3f generated=%llu fraction=%.4f phase=[%llu,%llu,%llu,%llu] states warmup=%llu active=%llu passthrough=%llu scene=%llu floor=%llu stale=%llu clock=%llu horizon=%llu shown=%llu missed=%llu real-won=%llu generator-refused=%llu (app slots, not SF scanout)",
+            FG_STATUS_LOG("[adaptive] last300-real fps=%.3f generated=%llu fraction=%.4f phase=[%llu,%llu,%llu,%llu] states warmup=%llu active=%llu passthrough=%llu scene=%llu floor=%llu stale=%llu clock=%llu horizon=%llu shown=%llu missed=%llu real-won=%llu generator-refused=%llu (app slots, not SF scanout)",
                 seconds>0?299/seconds:0,(unsigned long long)g_adaptive_stats.generated,
                 (double)g_adaptive_stats.generated/(300+g_adaptive_stats.generated),
                 (unsigned long long)g_adaptive_stats.phase[0],(unsigned long long)g_adaptive_stats.phase[1],
@@ -10345,6 +10346,9 @@ enqueue:
                 (unsigned long long)atomic_exchange(&g_adaptive_stats.missed,0),
                 (unsigned long long)atomic_exchange(&g_adaptive_stats.suppressed,0),
                 (unsigned long long)g_adaptive_stats.generator_refused);
+            fg_status_logcat("[framegen-output-status] requested=%uHz real-cap=%uHz observed-clock=%uHz refresh-ns=%llu; generated=submitted jobs, shown=app handoffs, neither guarantees physical scanout",
+                requested_output,runtime_fps_adaptive_real_cap_hz(),fg_output_clock_hz(b->refresh_ns),
+                (unsigned long long)b->refresh_ns);
             g_adaptive_stats.real=g_adaptive_stats.first_ns=g_adaptive_stats.last_ns=g_adaptive_stats.generated=0;
             g_adaptive_stats.generator_refused=0;
             memset(g_adaptive_stats.phase,0,sizeof g_adaptive_stats.phase);

@@ -1,8 +1,10 @@
 # Build the separate TotK FG Lab app
 
 This fork can be packaged as **TotK FG Lab**, app id **`com.aure.totk.test`**,
-version **`1.1.0-fg.1`**. It installs alongside the upstream `com.aure.totk` app.
-The test app has its own settings, private data and signing key. Keep the upstream
+version **`1.1.0-fg.2`**. It installs alongside the upstream `com.aure.totk` app.
+The test app has its own settings, private data and signing key. Version fg.2
+updates fg.1 in place when signed with the same lab key; never generate a new key
+for an update or uninstall the lab app just to install a new build. Keep the upstream
 app installed and use its Saves export when you want to copy a save to the lab.
 Do not select the same writable game-data directory for simultaneous runs.
 
@@ -101,8 +103,8 @@ PY
   --key "$FG_KEY" \
   --work "$FG_WORK/build" --jobs 4 \
   --package com.aure.totk.test --label 'TotK FG Lab' \
-  --version-name 1.1.0-fg.1 --version-code 10101 \
-  --out "$FG_WORK/TotK-FG-Lab-1.1.0-fg.1.apk"
+  --version-name 1.1.0-fg.2 --version-code 10102 \
+  --out "$FG_WORK/TotK-FG-Lab-1.1.0-fg.2.apk"
 ```
 
 `--jobs 4` limits the main native build. Some upstream dependency helpers choose
@@ -125,9 +127,9 @@ output SHA-256:
 
 ```sh
 git rev-parse HEAD
-sha256sum "$FG_WORK/TotK-FG-Lab-1.1.0-fg.1.apk"
+sha256sum "$FG_WORK/TotK-FG-Lab-1.1.0-fg.2.apk"
 "$FG_WORK/venv/bin/python" games/totk/android/build_release.py \
-  --audit "$FG_WORK/TotK-FG-Lab-1.1.0-fg.1.apk"
+  --audit "$FG_WORK/TotK-FG-Lab-1.1.0-fg.2.apk"
 ```
 
 `tests/test_release_app_identity.py` tests the full release CLI's identity
