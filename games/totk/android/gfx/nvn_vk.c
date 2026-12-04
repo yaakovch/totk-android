@@ -25,6 +25,7 @@
 #include "vk_framegen.h"
 #include "vk_framegen_qcom.h"
 #include "vk_framegen_lsfg.h"
+#include "vk_submit_trace.h"
 #include "framegen_dispatch_trace.h"
 #include "framegen_adaptive_defaults.h"
 #include "vk_timestamp.h"
@@ -2099,6 +2100,104 @@ static uint64_t replay_until(unsigned slot) { /* g_mu */
     uint64_t split=g_external[slot].until, owner=g_replay_owner[slot].until;
     return split>owner ? split : owner;
 }
+/* A selected Lab source arms this diagnostic once. All receipt fields are
+ * protected by g_mu; no receipt influences a submit, fence wait or reuse. */
+static _Atomic int g_submit_trace_on;
+static uint64_t g_submit_trace_generation[RING];
+static vk_submit_trace g_submit_trace[VK_SUBMIT_TRACE_WATCHES];
+static unsigned submit_trace_members(const slot_t *s,uintptr_t cb) {
+    unsigned matches=0;
+    for (unsigned i=0;i<s->nprimary;i++)
+        matches+=(uintptr_t)(s->nprimary>1 ? s->primary[i]:s->cb)==cb;
+    return matches;
+}
+void vk_submit_trace_watch(unsigned source,uint64_t frame,uint64_t epoch,uintptr_t cb) {
+    if (source>=VK_SUBMIT_TRACE_WATCHES || !frame || !epoch || !cb || !g_cur) return;
+    pthread_mutex_lock(&g_mu);
+    unsigned slot=(unsigned)(g_cur-g_ring);
+    g_submit_trace[source]=(vk_submit_trace){.frame=frame,.epoch=epoch,
+        .expected_ticket=g_reserved_fence+1,.command_buffer=cb,
+        .record_slot=slot,.record_generation=g_submit_trace_generation[slot],
+        .record_primaries=g_cur->nprimary,.record_matches=submit_trace_members(g_cur,cb)};
+    atomic_store_explicit(&g_submit_trace_on,1,memory_order_release);
+    pthread_mutex_unlock(&g_mu);
+}
+static void submit_trace_reset(slot_t *s) {
+    if (!atomic_load_explicit(&g_submit_trace_on,memory_order_acquire)) return;
+    pthread_mutex_lock(&g_mu);
+    unsigned slot=(unsigned)(s-g_ring);
+    for (unsigned i=0;i<VK_SUBMIT_TRACE_WATCHES;i++) {
+        vk_submit_trace *r=&g_submit_trace[i];
+        if (!r->frame || r->record_slot!=slot || r->record_generation!=g_submit_trace_generation[slot]) continue;
+        r->reused=1; r->first_reuse_done=atomic_load_explicit(&g_done,memory_order_relaxed);
+        r->first_reuse_reserved=g_reserved_fence; r->first_reuse_until=replay_until(slot);
+    }
+    g_submit_trace_generation[slot]++;
+    pthread_mutex_unlock(&g_mu);
+}
+/* The seal/queue/publication hooks already hold g_mu. The exact source watch
+ * is installed before its seal, so no producer metadata is read by workers. */
+static void submit_trace_seal(const slot_t *s) {
+    if (!atomic_load_explicit(&g_submit_trace_on,memory_order_acquire)) return;
+    for (unsigned i=0;i<VK_SUBMIT_TRACE_WATCHES;i++) {
+        vk_submit_trace *r=&g_submit_trace[i];
+        if (!r->frame || r->expected_ticket!=s->value) continue;
+        r->seal_ticket=s->value; r->seal_slot=(unsigned)(s-g_ring);
+        r->seal_primaries=s->nprimary; r->seal_matches=submit_trace_members(s,r->command_buffer);
+    }
+}
+static void submit_trace_queue(const slot_t *s,const VkSubmitInfo2 *info,VkResult result) {
+    if (!atomic_load_explicit(&g_submit_trace_on,memory_order_acquire)) return;
+    for (unsigned i=0;i<VK_SUBMIT_TRACE_WATCHES;i++) {
+        vk_submit_trace *r=&g_submit_trace[i];
+        if (!r->frame || r->expected_ticket!=s->value) continue;
+        r->queue_ticket=s->value; r->queue_slot=(unsigned)(s-g_ring);
+        r->queue_generation=g_submit_trace_generation[r->queue_slot];
+        r->queue_fence=(uintptr_t)s->fence; r->queue_result=(int)result;
+        r->queue_commands=info->commandBufferInfoCount; r->queue_matches=0;
+        for (unsigned c=0;c<info->commandBufferInfoCount;c++)
+            r->queue_matches+=(uintptr_t)info->pCommandBufferInfos[c].commandBuffer==r->command_buffer;
+        r->queue_replay_until=replay_until(r->queue_slot);
+    }
+}
+static void submit_trace_wait(const slot_t *s) {
+    if (!atomic_load_explicit(&g_submit_trace_on,memory_order_acquire)) return;
+    pthread_mutex_lock(&g_mu);
+    unsigned slot=(unsigned)(s-g_ring);
+    for (unsigned i=0;i<VK_SUBMIT_TRACE_WATCHES;i++) {
+        vk_submit_trace *r=&g_submit_trace[i];
+        if (!r->frame || r->queue_ticket!=s->value || r->queue_slot!=slot ||
+            r->queue_generation!=g_submit_trace_generation[slot]) continue;
+        r->fence_waits++; r->fence_matches+=(uintptr_t)s->fence==r->queue_fence;
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+static void submit_trace_published(const slot_t *s) {
+    if (!atomic_load_explicit(&g_submit_trace_on,memory_order_acquire)) return;
+    for (unsigned i=0;i<VK_SUBMIT_TRACE_WATCHES;i++) {
+        vk_submit_trace *r=&g_submit_trace[i];
+        if (r->frame && r->queue_ticket==s->value && r->queue_slot==(unsigned)(s-g_ring) &&
+            r->queue_generation==g_submit_trace_generation[r->queue_slot]) r->published=1;
+    }
+}
+int vk_submit_trace_read(unsigned source,uint64_t frame,uint64_t epoch,vk_submit_trace *out) {
+    if (!out || source>=VK_SUBMIT_TRACE_WATCHES ||
+        !atomic_load_explicit(&g_submit_trace_on,memory_order_acquire)) return 0;
+    pthread_mutex_lock(&g_mu);
+    const vk_submit_trace *r=&g_submit_trace[source];
+    int exact=r->frame==frame && r->epoch==epoch && r->record_slot<RING;
+    if (exact) {
+        *out=*r;
+        out->current_generation=g_submit_trace_generation[r->record_slot];
+        out->current_slot_ticket=g_ring[r->record_slot].value;
+        out->current_done=atomic_load_explicit(&g_done,memory_order_relaxed);
+        out->current_queued=g_fence; out->current_reserved=g_reserved_fence;
+        out->current_until=replay_until(r->record_slot);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return exact;
+}
+/* End bounded source submission receipts. */
 static void replay_retire(uint64_t done) { /* g_mu; also called after submit-owner retirement */
     if (!g_replay_pins) return;
     for (unsigned i=0;i<RING;i++) {
@@ -2553,6 +2652,7 @@ static void gpu_wait_slot(slot_t *s) {
         r = vkWaitForFences(V.dev, 1, &s->fence, VK_TRUE, 5000000000ull);
     }
     if (r) VK_DIE_RESULT(r, "waiting for the GPU (submission %llu): %d%s", (unsigned long long)s->value, r, r == VK_ERROR_DEVICE_LOST ? " (device lost)" : "");
+    submit_trace_wait(s);
 }
 /* Never writes guest memory. A post-op write may fault on a page a LATER submitted frame reads. The original
    completion thread cannot publish that later GPU fence while blocked in its own post op, so a GPU-only cursor is
@@ -2682,6 +2782,7 @@ static void *completion_thread(void *arg) {
         s->npost = 0; s->busy = 0; g_qhead++;
         if (!s->submit_busy && !replay_until((unsigned)(s-g_ring))) vk_record_slot_retire((unsigned)(s-g_ring));
         atomic_store(&g_done, s->value);
+        submit_trace_published(s);
         replay_retire(s->value);
         if (track_ready) {
             unsigned index = (unsigned)(s->value % PRESENT_READY_HISTORY);
@@ -2908,6 +3009,7 @@ static void slot_descriptors_recycle(slot_t *s) {
     s->dstock_on = want;   /* switched on: the stock starts empty on reset pools */
 }
 static void slot_open(slot_t *s) {
+    submit_trace_reset(s);
     if (ordered_fallback) atomic_fetch_add_explicit(&ordered_counts[5], 1, memory_order_relaxed);
     VK_REC_DO(VK_REC_O_RESET,
     if (!s->pool) {
@@ -3153,6 +3255,7 @@ static void slot_queue(slot_t *s, int background) {
     if (external) g_external[s-g_ring].signal=g_external[s-g_ring].wait=VK_NULL_HANDLE;
     nvn_dirty_lag_submitted(s->value);
     if (background) pthread_mutex_lock(&g_mu);
+    submit_trace_queue(s,&si,r);
     if (s->publication) g_ub_publication = s->value;
     g_queue_[g_qtail++ % RING] = s; g_fence = s->value;
     if (!background) g_submit_done_value = s->value;
@@ -3356,7 +3459,8 @@ static uint64_t slot_submit_inner(int with_posts, vk_pass_end_kind reason) {
     int untracked_wait = !asynchronous && lag_wait_on() ? lag_guard_submit(slot, value) : 0;
     int join_required = with_posts || !g_in_sub || reason == VK_PASS_END_CPU_WAIT;
     s->publication = publish; s->join_on_walk = join_required;
-    pthread_mutex_lock(&g_mu); s->value = ++g_reserved_fence; s->submit_busy = asynchronous; pthread_mutex_unlock(&g_mu);
+    pthread_mutex_lock(&g_mu); s->value = ++g_reserved_fence; s->submit_busy = asynchronous;
+    submit_trace_seal(s); pthread_mutex_unlock(&g_mu);
     if (vk_fg_lsfg_probe_requested())
         vk_fg_lsfg_sealed(s->nprimary>1 ? s->primary : &s->cb,s->nprimary>1 ? s->nprimary : 1,s->value);
     s->ft_frame = 0; s->ft_gpu_done = 0;

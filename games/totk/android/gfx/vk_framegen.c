@@ -12,6 +12,7 @@
 #include "vk_present_slots.h"
 #include "vk_framegen_qcom.h"
 #include "vk_framegen_lsfg.h"
+#include "vk_submit_trace.h"
 #include "framegen_budget_external.h"
 #include "vk_overlay.h"
 #include "framegen_drs.h"
@@ -1644,6 +1645,24 @@ unavailable:;
             (unsigned long long)s->replay_begin_epoch,(unsigned long long)s->replay_end_epoch,
             (unsigned long long)s->replay_begin_ticket_predicted,(unsigned long long)s->replay_end_ticket_predicted,
             s->replay_begin_cb==s->replay_end_cb,s->replay_begin_routed,s->replay_end_routed);
+        vk_submit_trace receipt;
+        if (vk_submit_trace_read(index,s->captured_real_frame,s->capture_epoch,&receipt)) {
+            FG_STATUS_LOG("[framegen-replay-submit-receipt] frame=%llu epoch=%llu expected=%llu record-slot=%u generation=%llu record-primaries=%u record-matches=%u seal=%llu seal-slot=%u seal-primaries=%u seal-matches=%u queue=%llu queue-slot=%u queue-generation=%llu commands=%u queue-matches=%u result=%d queue-replay-until=%llu fence-waits=%u fence-matches=%u published=%u; actual VkSubmitInfo2 membership and successful same-incarnation Vulkan fence waits, not GPU timestamps",
+                (unsigned long long)receipt.frame,(unsigned long long)receipt.epoch,
+                (unsigned long long)receipt.expected_ticket,receipt.record_slot,(unsigned long long)receipt.record_generation,
+                receipt.record_primaries,receipt.record_matches,(unsigned long long)receipt.seal_ticket,
+                receipt.seal_slot,receipt.seal_primaries,receipt.seal_matches,(unsigned long long)receipt.queue_ticket,
+                receipt.queue_slot,(unsigned long long)receipt.queue_generation,receipt.queue_commands,receipt.queue_matches,
+                receipt.queue_result,(unsigned long long)receipt.queue_replay_until,
+                receipt.fence_waits,receipt.fence_matches,receipt.published);
+            FG_STATUS_LOG("[framegen-replay-reuse-receipt] reused=%u first-reuse-done=%llu first-reuse-reserved=%llu first-reuse-until=%llu current-generation=%llu current-slot-ticket=%llu done=%llu queued=%llu reserved=%llu current-replay-until=%llu; observed under backend mutex, no forced wait or ownership change",
+                receipt.reused,(unsigned long long)receipt.first_reuse_done,(unsigned long long)receipt.first_reuse_reserved,
+                (unsigned long long)receipt.first_reuse_until,(unsigned long long)receipt.current_generation,
+                (unsigned long long)receipt.current_slot_ticket,(unsigned long long)receipt.current_done,
+                (unsigned long long)receipt.current_queued,(unsigned long long)receipt.current_reserved,
+                (unsigned long long)receipt.current_until);
+        } else FG_STATUS_LOG("[framegen-replay-submit-receipt] source=%u frame=%llu epoch=%llu unavailable (no exact diagnostic watch)",
+            index,(unsigned long long)s->captured_real_frame,(unsigned long long)s->capture_epoch);
     }
     return 0;
 }
@@ -2998,6 +3017,7 @@ void vk_fg_replay_end(VkCommandBuffer cb, int final) {
             s->replay_end_epoch=s->capture_epoch;
             s->replay_end_cb=cb;
             s->replay_end_routed=(unsigned)vk_sections_active(cb);
+            vk_submit_trace_watch((unsigned)F.current,s->captured_real_frame,s->capture_epoch,(uintptr_t)cb);
         }
         if (final == 1) F.source[F.current].transferred = 1;
         fg_profile_source_mark((unsigned)F.current,FG_PROFILE_REPLAY);

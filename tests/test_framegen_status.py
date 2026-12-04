@@ -185,6 +185,7 @@ int main(void) {
 #include <stdarg.h>
 #include <string.h>
 #include <math.h>
+#include "vk_submit_trace.h"
 typedef int VkResult;
 enum { VK_SUCCESS=0,VK_NOT_READY=1,VK_QUERY_RESULT_64_BIT=1,
     VK_QUERY_RESULT_WITH_AVAILABILITY_BIT=2,FG_SOURCES=4,FG_OUTPUTS=9 };
@@ -213,6 +214,9 @@ static void test_log(const char *format,...) {
 }
 #define FG_STATUS_LOG(...) test_log(__VA_ARGS__)
 static int fg_status_selected(void) { return selected; }
+int vk_submit_trace_read(unsigned source,uint64_t frame,uint64_t epoch,vk_submit_trace *out) {
+    (void)source;(void)frame;(void)epoch;(void)out; return 0;
+}
 static int vk_fg_interpolating(void) { return 1; }
 static void fg_suspend(const char *reason) { (void)reason; fg_suspended=1; }
 static int fg_authority_timestamp(unsigned index,double *ms) {
@@ -260,6 +264,117 @@ int main(void) {
 '''
         output = self.compile_run(stubs + timestamp + source_timestamp + probe)
         self.assertIn('failure-only timestamp observation preserves refusal passed', output)
+
+    def test_submission_receipt_observes_actual_membership_and_reuse(self):
+        source = (GFX / 'nvn_vk.c').read_text()
+        start = source.index('static _Atomic int g_submit_trace_on;')
+        functions = source[start:source.index('/* End bounded source submission receipts. */', start)]
+        stubs = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "vk_submit_trace.h"
+enum { RING=8 };
+typedef int VkResult;
+typedef uintptr_t VkCommandBuffer;
+typedef struct { VkCommandBuffer commandBuffer; } VkCommandBufferSubmitInfo;
+typedef struct {
+    unsigned commandBufferInfoCount;
+    const VkCommandBufferSubmitInfo *pCommandBufferInfos;
+} VkSubmitInfo2;
+typedef struct {
+    VkCommandBuffer cb,*primary; uintptr_t fence;
+    unsigned nprimary; uint64_t value;
+} slot_t;
+static slot_t g_ring[RING],*g_cur;
+static pthread_mutex_t g_mu=PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_done;
+static uint64_t g_reserved_fence,g_fence,pins[RING];
+static uint64_t replay_until(unsigned slot) { return pins[slot]; }
+'''
+        probe = r'''
+static void seal_queue(slot_t *slot,uint64_t ticket,const VkCommandBufferSubmitInfo *commands,unsigned count) {
+    VkSubmitInfo2 info={.commandBufferInfoCount=count,.pCommandBufferInfos=commands};
+    pthread_mutex_lock(&g_mu);
+    slot->value=g_reserved_fence=ticket;
+    submit_trace_seal(slot); submit_trace_queue(slot,&info,0); g_fence=ticket;
+    pthread_mutex_unlock(&g_mu);
+}
+static void publish(slot_t *slot) {
+    submit_trace_wait(slot);
+    pthread_mutex_lock(&g_mu); g_done=slot->value; submit_trace_published(slot);
+    pthread_mutex_unlock(&g_mu);
+}
+int main(void) {
+    vk_submit_trace result={.frame=999};
+    submit_trace_reset(&g_ring[0]); submit_trace_wait(&g_ring[0]);
+    assert(!g_submit_trace_generation[0] && !vk_submit_trace_read(0,0,0,&result));
+    assert(result.frame==999);
+    VkCommandBuffer primaries[]={11,22,33};
+    VkCommandBufferSubmitInfo commands[]={{5},{11},{22},{33}};
+    slot_t *slot=g_cur=&g_ring[2];
+    *slot=(slot_t){.cb=33,.primary=primaries,.nprimary=3,.fence=77};
+    g_reserved_fence=100;
+    /* The endpoint is in a middle primary, not the last current CB. */
+    vk_submit_trace_watch(1,550,191,22);
+    pins[2]=UINT64_MAX;
+    seal_queue(slot,101,commands,4); publish(slot);
+    assert(vk_submit_trace_read(1,550,191,&result));
+    assert(result.expected_ticket==101 && result.record_slot==2 && !result.record_generation);
+    assert(result.record_primaries==3 && result.record_matches==1);
+    assert(result.seal_ticket==101 && result.seal_primaries==3 && result.seal_matches==1);
+    assert(result.queue_ticket==101 && result.queue_slot==2 && result.queue_commands==4);
+    assert(result.queue_matches==1 && !result.queue_result && result.queue_replay_until==UINT64_MAX);
+    assert(result.fence_waits==1 && result.fence_matches==1 && result.published && !result.reused);
+    /* Three split/continuation pairs cannot replace the source's receipt. */
+    for(unsigned child=0;child<6;child++) {
+        slot_t *next=&g_ring[(3+child)%RING];
+        *next=(slot_t){.cb=90+child,.nprimary=1,.fence=90+child};
+        VkCommandBufferSubmitInfo next_command={next->cb};
+        seal_queue(next,102+child,&next_command,1); publish(next);
+    }
+    assert(vk_submit_trace_read(1,550,191,&result));
+    assert(result.queue_ticket==101 && result.queue_matches==1 && result.fence_waits==1);
+    assert(result.current_done==107 && result.current_queued==107 && result.current_reserved==107);
+    pins[2]=0; submit_trace_reset(slot);
+    assert(vk_submit_trace_read(1,550,191,&result));
+    assert(result.reused && result.first_reuse_done==107 && result.first_reuse_reserved==107);
+    assert(!result.first_reuse_until && result.current_generation==1 && result.queue_ticket==101);
+    /* An omitted endpoint CB is observable despite successful queue/fence
+       callbacks; receipts never turn it into submission authority. */
+    VkCommandBuffer new_primaries[]={44,55,66};
+    VkCommandBufferSubmitInfo missing[]={{44},{66}};
+    *slot=(slot_t){.cb=66,.primary=new_primaries,.nprimary=3,.fence=88};
+    vk_submit_trace_watch(1,551,191,55);
+    seal_queue(slot,108,missing,2);
+    slot->fence=89; submit_trace_wait(slot);
+    assert(vk_submit_trace_read(1,551,191,&result));
+    assert(result.record_generation==1 && result.record_matches==1 && result.seal_matches==1);
+    assert(result.queue_commands==2 && !result.queue_matches);
+    assert(result.fence_waits==1 && !result.fence_matches && !result.published);
+    /* Simulated premature reset is recorded, not corrected or authorized. */
+    pins[2]=UINT64_MAX; submit_trace_reset(slot);
+    assert(vk_submit_trace_read(1,551,191,&result));
+    assert(result.reused && result.first_reuse_done==107 && result.queue_ticket==108);
+    assert(result.first_reuse_until==UINT64_MAX && result.current_generation==2);
+    assert(g_done==107 && g_reserved_fence==108 && pins[2]==UINT64_MAX);
+    submit_trace_wait(slot); /* A different incarnation cannot certify the old fence. */
+    assert(vk_submit_trace_read(1,551,191,&result) && result.fence_waits==1);
+    vk_submit_trace before=result;
+    assert(!vk_submit_trace_read(1,550,191,&result));
+    assert(!vk_submit_trace_read(1,551,192,&result));
+    assert(!vk_submit_trace_read(4,551,191,&result));
+    assert(!memcmp(&before,&result,sizeof result));
+    vk_submit_trace_watch(4,700,192,55);
+    assert(vk_submit_trace_read(1,551,191,&result) && result.frame==551);
+    puts("production submit receipts: actual membership, fence identity and three-child reuse passed");
+}
+'''
+        output = self.compile_run(stubs + functions + probe, ('-pthread', '-Wall', '-Wextra', '-Werror'))
+        self.assertIn('production submit receipts:', output)
 
     def test_present_completion_receipt_is_single_call_and_passive(self):
         source = (GFX / 'vk_draw.c').read_text()
