@@ -17,6 +17,20 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0 # Save compatibility fixtures read historical tagged/commit sources with git show.
+      - name: Prepare pinned historical save fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          save_fixture_commit=41c39116277ef1b5dd775516737a12e59f37b84b
+          if ! git cat-file -e "$save_fixture_commit^{commit}" 2>/dev/null; then
+            git fetch --no-tags https://github.com/AurelioB/totk-android.git "$save_fixture_commit"
+          fi
+          test "$(git rev-parse "$save_fixture_commit^{commit}")" = "$save_fixture_commit"
+          git merge-base --is-ancestor "$save_fixture_commit" HEAD
+          if ! git show-ref --verify --quiet refs/tags/v1.0.1; then
+            git tag v1.0.1 "$save_fixture_commit"
+          fi
+          test "$(git rev-parse 'refs/tags/v1.0.1^{commit}')" = "$save_fixture_commit"
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.14'
