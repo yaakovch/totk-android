@@ -1815,7 +1815,7 @@ static void android_lab_noslabcs_report(int applied) {
     if (!applied) return;
     const char *debug=getenv("TU_DEBUG"), *lead=getenv("TOTK_FRAMEGEN_LEAD_REFRESHES");
     if (applied==1 && debug && !strcmp(debug,"noslabcs") && lead && !strcmp(lead,"1"))
-        fprintf(stderr,"[totk-lab-diagnostic] arm=noslabcs-lead1 TOTK_FG_LAB_DIAG_NOSLABCS=1 effective TU_DEBUG=noslabcs TOTK_FRAMEGEN_LEAD_REFRESHES=1; process only, driver selection and files unchanged; allocator experiment, not a performance claim\n");
+        fprintf(stderr,"[totk-lab-diagnostic] arm=noslabcs-lead1 TOTK_FG_LAB_DIAG_NOSLABCS=1 effective TU_DEBUG=noslabcs TOTK_FRAMEGEN_LEAD_REFRESHES=1; process only, driver selection and configuration files unchanged; allocator experiment, not a performance claim\n");
     else fprintf(stderr,"[totk-lab-diagnostic] arm=noslabcs-lead1 inactive reason=%s; explicit environment values preserved and omitted\n",
         applied==2 ? "explicit-driver-or-lead" : applied<0 ? "environment-allocation-failed" : "effective-values-changed");
 #else
