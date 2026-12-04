@@ -7803,9 +7803,24 @@ static void pres_slot_reserve(pres_buf *b, double requested_period) {
     uint64_t now = host_now_ns();
     if (on == VK_PRESENT_SLOTS_CONFIG_FIXED && vk_fg_adaptive()) {
         static uint64_t last_real, generation;
+        static int lead_logged;
         if (!callback || refresh<8000000 || refresh>18000000 || callback>now) return;
         if (generation!=b->generation) { last_real=0; generation=b->generation; }
         uint64_t target=fg_adaptive_first_slot(callback,refresh,now);
+        /* Multi-output work starts after the real submission. Give every NEW
+         * reservation the same bounded GPU lead as the direct QCOM path below.
+         * Children keep their offsets from this display anchor; simulation
+         * timestamps and already queued deadlines are never moved. */
+        if (target && runtime_fps_adaptive_output_hz()) {
+            uint64_t lead=(uint64_t)vk_fg_lead_refreshes()*refresh;
+            if (target>UINT64_MAX-lead) return;
+            target+=lead;
+            if (!lead_logged) {
+                FG_STATUS_LOG("[framegen-display-lead] new-reservation extra-refreshes=%u extra-ms=%.3f; immutable real/child display anchor, simulation time unchanged",
+                    vk_fg_lead_refreshes(),lead/1e6);
+                lead_logged=1;
+            }
+        }
         if (target && target<=last_real) target=fg_adaptive_first_slot(last_real,refresh,now);
         if (!target) return;
         b->desired_ns=b->copy_open_ns=last_real=target;

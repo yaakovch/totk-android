@@ -50,6 +50,14 @@ both processes without a SharedPreferences cache. They contain no URL; changing 
 `Settings.env()` (`games/totk/android/java/com/aure/totk/setup/Settings.java`, host-tested in
 `tests/test_android_settings.py`) turns the menu into these lines:
 
+In this fork, **Frame output** is the single visible control for the native rate
+and generation mode. The Frame rate and Frame generation rows below document the
+underlying stored fields and upstream timing blocks; they are not separate menu
+controls. Thor 2×/3×/4× and Adaptive use the combined profiles documented in
+[Thor frame generation](thor-frame-generation.md#what-you-can-select). Only
+Adaptive exposes its output-target row. The lab package's private paths use
+`com.aure.totk.test` in place of the upstream `com.aure.totk` examples on this page.
+
 | Menu option | Value | `settings.env` lines |
 |---|---|---|
 | Game data location | SD card or chosen folder | `TOTK_DATA_DIR=<path>` (first line; absent for internal storage) |

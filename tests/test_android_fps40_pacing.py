@@ -50,6 +50,7 @@ class AndroidFps40Pacing(unittest.TestCase):
 #include "games/totk/android/gfx/vk_present_slots.h"
 #include "games/totk/android/gfx/display_clock.h"
 #include "games/totk/android/gfx/display_pace.h"
+#include "games/totk/android/gfx/framegen_adaptive.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -57,6 +58,7 @@ class AndroidFps40Pacing(unittest.TestCase):
 #include <string.h>
 #include <stdatomic.h>
 #define LOGV(...) fprintf(stderr, __VA_ARGS__)
+#define FG_STATUS_LOG(...) fprintf(stderr, __VA_ARGS__)
 static int present_slots_on, present_slots_auto, display_refresh_observed;
 static pthread_mutex_t display_mu = PTHREAD_MUTEX_INITIALIZER;
 static display_pacer display_clock;
@@ -78,12 +80,13 @@ typedef struct {
     uint32_t interval;
 } pres_buf;
 static vk_present_interp g_pres_interp = {.retained = -1};
-static int vk_fg_adaptive(void) { return 0; }
+static int adaptive;
+static unsigned output_hz, lead_refreshes = 1;
+static int vk_fg_adaptive(void) { return adaptive; }
+static unsigned runtime_fps_adaptive_output_hz(void) { return output_hz; }
+static unsigned vk_fg_lead_refreshes(void) { return lead_refreshes; }
 static int runtime_fps_hybrid_selected(void) { return 0; }
 static int runtime_fps_hybrid_interpolating(void) { return 0; }
-static uint64_t fg_adaptive_first_slot(uint64_t callback, uint64_t refresh, uint64_t time) {
-    (void)callback; (void)refresh; (void)time; assert(0); return 0;
-}
 '''
         source += section(backend, '/* Lock-free reservation event publication.',
                           '/* This snapshot never waits for a callback.')
@@ -100,7 +103,10 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     const uint64_t hz120 = 8333333, hz60 = 16666667;
     const char *scenario = argv[1];
-    const char *slots = !strcmp(scenario, "fixed") ? "1" : !strcmp(scenario, "off") ? "0" : "auto";
+    adaptive = !strncmp(scenario, "adaptive-", 9);
+    output_hz = adaptive && strcmp(scenario, "adaptive-legacy") ? 120u : 0u;
+    if (!strcmp(scenario, "adaptive-lead2")) lead_refreshes = 2;
+    const char *slots = !strcmp(scenario, "fixed") || adaptive ? "1" : !strcmp(scenario, "off") ? "0" : "auto";
     assert(!setenv("TOTK_PRESENT_SLOTS", slots, 1));
     assert(!setenv("TOTK_UNCAPPED", !strcmp(scenario, "uncapped0") ? "0" : "1", 1));
     assert(!setenv("TOTK_UNCAPPED_HZ", !strcmp(scenario, "cap55") ? "55" : "40", 1));
@@ -110,6 +116,28 @@ int main(int argc, char **argv) {
     configure_slots(slots);
     callback(now);
     uint64_t frame = 77, refresh = 88;
+    if (adaptive) {
+        display_refresh((int64_t)hz120, NULL);
+        callback(now + hz120);
+        now = display_clock.frame_ns + hz120 - 1; /* Just before vsync: old path gives 1ns lead. */
+        pres_buf queued = picture(1.0 / 30), saved = queued;
+        uint64_t extra = output_hz ? lead_refreshes * hz120 : 0;
+        assert(queued.desired_ns == now + 1 + extra);
+        assert(queued.copy_open_ns == queued.desired_ns && queued.refresh_ns == hz120 && queued.interval == 1);
+        /* A burst advances only the last-real floor, not another full lead on every reservation. */
+        pres_buf burst = picture(1.0 / 30);
+        assert(burst.desired_ns == queued.desired_ns + hz120);
+        for (unsigned i = 0; i < 120; i++) {
+            callback(now + 4 * hz120);
+            pres_buf next = picture(1.0 / 30);
+            assert(next.desired_ns == display_clock.frame_ns + hz120 + extra);
+            assert(next.desired_ns > burst.desired_ns);
+            burst = next;
+        }
+        assert(!memcmp(&queued, &saved, sizeof saved)); /* Queued slots never retimed. */
+        assert(!fg_adaptive_first_slot(UINT64_MAX-hz120+1,hz120,now));
+        return 0;
+    }
     if (!strcmp(scenario, "fixed")) {
         assert(runtime_android_present_clock(&frame, &refresh) && refresh == hz60);
         pres_buf b = picture(1.0 / 30);
@@ -174,7 +202,8 @@ int main(int argc, char **argv) {
 '''
         with tempfile.TemporaryDirectory(prefix='android-fps40-') as directory:
             probe = self.compile_probe(source, directory)
-            for scenario in ('auto', 'uncapped0', 'cap55', 'off', 'fixed'):
+            for scenario in ('auto', 'uncapped0', 'cap55', 'off', 'fixed',
+                             'adaptive-legacy', 'adaptive-lab', 'adaptive-lead2'):
                 with self.subTest(scenario=scenario):
                     self.command([str(probe), scenario])
 

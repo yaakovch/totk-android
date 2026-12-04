@@ -138,6 +138,21 @@ and checks both the unchanged upstream default and the separate lab identity.
 That test replaces native/dex compilation and the external signature verifier
 with fixtures; it does not establish Android runtime behavior.
 
+The focused menu and live-settings checks run with a host JDK on `PATH`:
+
+```sh
+python3 -m unittest discover -s tests -p 'test_android_settings.py'
+python3 -m unittest discover -s tests -p 'test_android_game_settings*.py'
+python3 -m unittest discover -s tests -p 'test_android_setup_controls.py'
+```
+
+The second command includes `test_android_game_settings_binder.py`, which exercises
+the production Binder protocol and visible-menu client using Android contract
+doubles. It covers authentication, bounded payloads, disconnect/death, query
+timeout and stale reply ordering. These tests complement the complete Android
+Java compilation in the APK build. Live unchanged-settings Resume, changed-profile
+Restart and actual frame-generation behavior still require the device checks.
+
 Before installation, independently inspect the actual APK manifest with the
 SDK's `aapt2 dump badging` and confirm the package and launcher label. Installation
 uses the device's normal package installer or `adb install -r` against one

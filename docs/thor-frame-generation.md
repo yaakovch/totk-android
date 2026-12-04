@@ -43,8 +43,10 @@ keeps Adaptive selected. The output profile is the only frame-policy control.
 ## Applying a changed profile
 
 These performance settings are chosen when a game process starts. They are not
-applied live to an already running game. The menu keeps an immutable snapshot of
-the settings used by that process so its main action can say what will happen:
+applied live to an already running game. The game process keeps an immutable
+session describing the settings it read at startup. The menu queries that live
+session through the app's existing private Binder service so its main action can
+say what will happen:
 
 - **Start game** starts a new session with the selected settings.
 - **Resume game** returns to an existing session whose launch settings still
@@ -58,6 +60,12 @@ process only after the previous process releases its game-data lock. Finishing
 pending writes does not create a new game save: save in game first if you want to
 keep your current progress. Ordinary Resume preserves the running session's
 original configuration.
+
+While the asynchronous query is pending, the action reads **Checking game
+settings…**. A disconnected, dead or unknown session cannot establish a settings
+match. The menu discards stale replies when the connection or visible activity
+changes; a persisted snapshot or another process's `/proc` entry is not used as
+proof that the current game has those settings.
 
 ## Display cadence and performance
 
