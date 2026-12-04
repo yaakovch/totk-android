@@ -117,6 +117,12 @@ int runtime_android_present_timelines(runtime_present_timelines *out);
 /* Native getInstance() observes the default internal display (logical ID0).
  * Unknown/unadmitted bindings return -1, never permission to tag other displays. */
 int runtime_android_present_timeline_display_id(void);
+/* Explicit Lab output profiles have independent API admission. This accessor
+ * additionally validates the current lifecycle/refresh epoch and callback age;
+ * failure is nonblocking and leaves out untouched. */
+int runtime_android_output_timeline_active(void);
+int runtime_android_output_timeline_display_id(void);
+int runtime_android_output_timelines(runtime_present_timelines *out);
 /* Independent default-off adaptive+QCOM clock admission. requested is exactly
  * TOTK_FG_ADAPTIVE_SLOTS=1, even when API/capability admission fails. active does
  * not imply a current sample or backend/device qualification. A missing/stale
@@ -153,6 +159,9 @@ static inline int runtime_android_present_clock(uint64_t *frame_ns, uint64_t *re
 static inline int runtime_android_present_timeline_active(void) { return 0; }
 static inline int runtime_android_present_timelines(runtime_present_timelines *out) { (void)out; return 0; }
 static inline int runtime_android_present_timeline_display_id(void) { return -1; }
+static inline int runtime_android_output_timeline_active(void) { return 0; }
+static inline int runtime_android_output_timeline_display_id(void) { return -1; }
+static inline int runtime_android_output_timelines(runtime_present_timelines *out) { (void)out; return 0; }
 static inline int runtime_android_adaptive_slots_requested(void) { return 0; }
 static inline int runtime_android_adaptive_slots_active(void) { return 0; }
 static inline int runtime_android_adaptive_slots_display_id(void) { return -1; }

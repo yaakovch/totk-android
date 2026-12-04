@@ -32,7 +32,7 @@ class AdaptivePublication(unittest.TestCase):
         source = (GFX / 'vk_draw.c').read_text()
         functions = '\n'.join(function(source, n) for n in (
             'pres_adaptive_job', 'pres_slots_ready_real_locked', 'pres_early_release_locked',
-            'pres_adaptive_decide_locked', 'pres_queue_locked'))
+            'pres_output_timeline_current_locked', 'pres_adaptive_decide_locked', 'pres_queue_locked'))
         probe = r'''#define __ANDROID__ 1
 #define TOTK_ANDROID_APP 1
 #include <stdint.h>
@@ -44,6 +44,7 @@ class AdaptivePublication(unittest.TestCase):
 #include "framegen_adaptive_present.h"
 #include "framegen_adaptive.h"
 #include "framegen_adaptive_latch.h"
+#include "framegen_output_timeline.h"
 #define NPRES 8
 #define P UINT64_C(16666667)
 #define BASE UINT64_C(1000000000)
@@ -54,6 +55,9 @@ typedef struct {
     uint64_t fence,source_fence,adaptive_token,adaptive_release_ns;
     int generated; unsigned adaptive_slots,interval,adaptive_latch_kind;
     uint64_t adaptive_source_ready_ns,adaptive_output_ready_ns;
+    unsigned output_timeline,timeline_role; int zero,timeline_display;
+    uint64_t output_clock_generation,output_source_deadline_ns;
+    runtime_present_timeline_entry display_timeline;
     fgs_slot adaptive_slot;
     _Atomic int adaptive_suppressed;
 } pres_buf;
@@ -64,6 +68,7 @@ static uint64_t now,ready[16]; static int done[16],window_live=1;
 static void *g_win=&window_live;
 static uint64_t g_win_generation=3,g_slot_clock_generation=4;
 static int g_win_display_id=0,g_adaptive_presenting=-1;
+static int g_pres_timeline=1;
 static fgs_state g_slot_policy;
 static fg_adaptive_present_state g_adaptive_publication;
 static uint64_t host_now_ns(void) {return now;}
@@ -77,6 +82,8 @@ int runtime_android_adaptive_slot_timelines(runtime_present_timelines *out) {
     *out=fixture_clock; return 1;
 }
 int runtime_android_adaptive_slots_display_id(void) {return 0;}
+int runtime_android_output_timeline_display_id(void) {return 0;}
+int runtime_android_output_timelines(runtime_present_timelines *out) {*out=fixture_clock;return 1;}
 static void pres_adaptive_wake_locked(void) {}
 static void pres_slots_observe_real_locked(pres_buf *b,uint64_t ns) {(void)b;(void)ns;}
 '''
@@ -210,10 +217,51 @@ static int lattice(void) {
     latch_on=0;
     return 0;
 }
+static int output_api(void) {
+    setup(0,0,0);g_pres_qt=0;
+    const uint64_t deadline=BASE+30000000,release=deadline-1000000;
+    now=release;
+    fixture_clock=(runtime_present_timelines){.generation=4,.refresh_ns=P,.count=1,
+        .frame_ns=now-1000000,.sampled_ns=now-500000,
+        .entries={{deadline+9500000,deadline,0}}};
+    pres_buf *b=&g_pres[0];
+    b->adaptive_slots=0;b->output_timeline=1;b->zero=1;b->timeline_display=0;
+    b->output_clock_generation=4;b->timeline_role=RUNTIME_PRESENT_TIMELINE_GENERATED;
+    b->display_timeline=fixture_clock.entries[0];b->desired_ns=b->display_timeline.expected_ns;
+    b->output_source_deadline_ns=deadline-P;b->adaptive_release_ns=release;
+    ready[1]=deadline-2000000;ready[2]=deadline-P-1000000;
+    now=release-1;
+    CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_WAIT);
+    now=release;
+    CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_APPLY);
+    CHECK(now<b->desired_ns-2000000); /* Actual API deadline releases before old hold. */
+    now=deadline;
+    CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_EXPIRED);
+    now=release;fixture_clock.generation++;
+    CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+    fixture_clock.generation--;g_win_display_id=1;
+    CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+    g_win_display_id=0;ready[2]=b->output_source_deadline_ns;
+    CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+    ready[2]--;ready[1]=deadline;
+    CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+    ready[1]--;b->display_timeline.vsync_id=-1;
+    CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+    b->display_timeline.vsync_id=0;
+    CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_APPLY);
+    g_pres_qt=1;g_pres_q[0]=1;
+    g_pres[1].adaptive_slots=0;g_pres[1].desired_ns=b->desired_ns;
+    ready[3]=0;
+    CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_YIELD);
+    ready[3]=now-1;
+    CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+    return 0;
+}
 int main(void) {
     for (latch_on=0;latch_on<2;latch_on++) if (scenarios()) return 1;
     latch_on=0;
     if (lattice()) return 1;
+    if (output_api()) return 1;
     printf("publication integration: %u checks\n",checks);return 0;
 }
 '''

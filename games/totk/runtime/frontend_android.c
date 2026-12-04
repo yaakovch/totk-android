@@ -34,6 +34,7 @@
 #include "../android/gfx/vk_pcache.h"
 #include <stdatomic.h>
 #include "present_clock.h"
+#include "../android/gfx/framegen_output_timeline.h"
 #include "thread_place.h"
 #include "log_history.h"
 #include "log_mirror.h"
@@ -153,6 +154,7 @@ static pthread_cond_t predict_cv;   /* CLOCK_MONOTONIC, initialized before callb
  * callback variant for its entire lifetime; display_mu owns every snapshot and
  * its refresh/lifecycle epoch. No callback-data pointer escapes the callback. */
 static _Atomic int present_timeline_on;
+static _Atomic int output_timeline_on;
 static _Atomic int adaptive_slots_requested, adaptive_slots_on;
 static struct {
     void (*post_vsync)(AChoreographer *, AChoreographer_vsyncCallback, void *);
@@ -166,12 +168,15 @@ static struct {
 static runtime_present_timelines present_timeline_snapshot;
 static uint64_t present_timeline_generation = 1;
 static uint64_t adaptive_slots_epoch_ns;
+static uint64_t output_timeline_epoch_ns;
 static int present_timeline_window, present_timeline_paused;
 static void present_timeline_invalidate_locked(void) {
     present_timeline_generation++;
     present_timeline_snapshot.count = 0;
     if (runtime_android_adaptive_slots_active())
         adaptive_slots_epoch_ns = runtime_now_ns();
+    if (runtime_android_output_timeline_active())
+        output_timeline_epoch_ns = runtime_now_ns();
 }
 
 /* Lock-free producer clock publication. All writers are serialized by
@@ -679,6 +684,25 @@ int runtime_android_present_timelines(runtime_present_timelines *out) {
 int runtime_android_adaptive_slots_requested(void) {
     return atomic_load_explicit(&adaptive_slots_requested, memory_order_relaxed);
 }
+int runtime_android_output_timeline_active(void) {
+    return atomic_load_explicit(&output_timeline_on,memory_order_relaxed);
+}
+int runtime_android_output_timeline_display_id(void) {
+    return runtime_android_output_timeline_active() ? 0 : -1;
+}
+int runtime_android_output_timelines(runtime_present_timelines *out) {
+    if (!out || !runtime_android_output_timeline_active()) return 0;
+    pthread_mutex_lock(&display_mu);
+    int ready=display_pace_ready && present_timeline_window && !present_timeline_paused &&
+        present_timeline_snapshot.generation==present_timeline_generation &&
+        present_timeline_snapshot.refresh_ns==(uint64_t)display_period_ns &&
+        present_timeline_snapshot.frame_ns>display_refresh_frame_ns &&
+        runtime_present_adaptive_slot_timelines_fresh(&present_timeline_snapshot,
+            runtime_now_ns(),output_timeline_epoch_ns);
+    if (ready) *out=present_timeline_snapshot;
+    pthread_mutex_unlock(&display_mu);
+    return ready;
+}
 int runtime_android_adaptive_slots_active(void) {
     return atomic_load_explicit(&adaptive_slots_on, memory_order_relaxed);
 }
@@ -1036,6 +1060,27 @@ static void adaptive_slots_configure(void) {
     fprintf(stderr, "[totk-adaptive-slots] clock admitted: API %d default display 0, copied expected-present/deadline/vsync-ID timelines (capacity %u); fresh lifecycle/refresh epoch required, renderer separately qualifies QCOM/window; locked timeline/acquire policy unchanged\n",
             api, (unsigned)RUNTIME_PRESENT_TIMELINE_CAPACITY);
 }
+static void output_timeline_configure(void) {
+    if (!fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),getenv("TOTK_FRAMEGEN_ENGINE"),
+            getenv("TOTK_FG_ADAPTIVE_SLOTS"),getenv("TOTK_FG_OUTPUT_HZ"))) return;
+    int selected=fg_output_timeline_request(getenv("TOTK_PRESENT_TIMELINE"));
+    int api=android_get_device_api_level();
+    const char *reason=selected==0 ? "explicit timeline opt-out" :
+        selected<0 ? "invalid timeline selector" : !present_slots_on ? "fixed slots unavailable" :
+        api<33 ? "requires Android API33" : NULL;
+    if (!reason) reason=present_timeline_load_api();
+    if (!reason && !dlsym(RTLD_DEFAULT,"ASurfaceTransaction_setFrameTimeline"))
+        reason="transaction timeline setter unavailable";
+    if (reason) {
+        fprintf(stderr,"[totk-output-timeline] refused: %s (API %d); real-only automatic presentation, no synthetic timeline fallback\n",reason,api);
+        return;
+    }
+    pthread_mutex_lock(&display_mu);
+    output_timeline_epoch_ns=runtime_now_ns();
+    atomic_store_explicit(&output_timeline_on,1,memory_order_relaxed);
+    pthread_mutex_unlock(&display_mu);
+    fprintf(stderr,"[totk-output-timeline] admitted: API %d default display 0, actual expected/deadline/ID entries; automatic transaction timestamps, bounded legacy output queue\n",api);
+}
 /* Called only by the admitted callback, under display_mu. The preferred index
  * is never clamped to a different API timeline if it falls outside our bound. */
 static void present_timeline_publish_locked(const AChoreographerFrameCallbackData *data,
@@ -1150,7 +1195,8 @@ static void *display_thread(void *arg) {
     AChoreographer *choreographer = AChoreographer_getInstance();
     if (!choreographer) runtime_fail("display Choreographer");
     AChoreographer_registerRefreshRateCallback(choreographer, display_refresh, NULL);
-    if (runtime_android_present_timeline_active() || runtime_android_adaptive_slots_active())
+    if (runtime_android_present_timeline_active() || runtime_android_adaptive_slots_active() ||
+            runtime_android_output_timeline_active())
         present_timeline_api.post_vsync(choreographer, display_vsync, choreographer);
     else
         AChoreographer_postFrameCallback64(choreographer, display_frame, choreographer);
@@ -1168,6 +1214,7 @@ static int android_display_vsync_start(void) {
     present_slots_on = slot_mode == VK_PRESENT_SLOTS_CONFIG_FIXED;
     present_slots_auto = slot_mode == VK_PRESENT_SLOTS_CONFIG_AUTO40;
     present_timeline_configure();
+    output_timeline_configure();
     adaptive_slots_configure();
     acquire_clock_on = acquire && !strcmp(acquire, "vsync");
     predict_requested = slack && !strcmp(slack, "predict") && present_slots_on &&

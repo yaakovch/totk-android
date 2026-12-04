@@ -30,6 +30,7 @@
 #include "../../runtime/fps_adaptive_runtime.h"
 #include "framegen_adaptive.h"
 #include "framegen_adaptive_plan.h"
+#include "framegen_output_timeline.h"
 #include "framegen_status_log.h"
 #include "framegen_adaptive_present.h"
 #include "framegen_adaptive_slots.h"
@@ -7003,6 +7004,8 @@ typedef struct {
     runtime_present_timeline_entry display_timeline; /* immutable API tuple, or ID=-1 re-anchor */
     unsigned timeline_role; /* 0=legacy, 1=real, 2=generated; assigned with the reservation */
     int timeline_display; /* immutable window logical-display ID, -1 if attachment raced */
+    unsigned output_timeline; /* explicit Lab profile, including real-only API fallback */
+    uint64_t output_clock_generation, output_source_deadline_ns;
     uint64_t frame, ctr[10];   /* black_check: the frame and the counters it was drawn with */
     runtime_present_prediction prediction;
     runtime_fps_auto_frame auto_frame;
@@ -7036,6 +7039,8 @@ static int g_pres_async_retire; /* exact opt-in, immutable before presenter star
 #endif
 static int g_pres_slot_diag; /* FRAMEGEN_DIAG only; no extra clocks/stores in ordinary play */
 static int g_pres_timeline;
+static int g_pres_output_timeline;
+static uint64_t g_output_window_generation, g_output_last_real_ns;
 static unsigned g_pres_floor_ns;
 static unsigned g_pres_guard_ns;
 static int g_pres_distinct_refreshes;
@@ -7435,11 +7440,27 @@ static int pres_slots_ready_real_locked(const pres_buf *child, uint64_t now,
     }
     return have;
 }
+static int pres_output_timeline_current_locked(const pres_buf *b, uint64_t now) {
+    runtime_present_timelines clock;
+    return b->output_timeline && g_pres_timeline && b->zero && b->timeline_role &&
+        b->timeline_display==g_win_display_id && runtime_android_output_timelines(&clock) &&
+        fg_output_timeline_current(&clock,b->output_clock_generation,b->refresh_ns,
+            runtime_android_output_timeline_display_id(),g_win_display_id,b->display_timeline,now);
+}
 static fg_adaptive_present_result pres_adaptive_decide_locked(pres_buf *b) {
     runtime_fps_adaptive_frame stamp=runtime_fps_adaptive_snapshot();
     fg_adaptive_present_context context={.now=host_now_ns(),.epoch=stamp.epoch,
         .generation=g_win_generation,.window=g_win!=NULL,
         .suppressed=atomic_load_explicit(&b->adaptive_suppressed,memory_order_acquire)};
+    if (b->output_timeline && b->generated) {
+        if (!b->display_timeline.deadline_ns || context.now>=b->display_timeline.deadline_ns)
+            return FG_ADAPTIVE_PRESENT_EXPIRED;
+        if (!pres_output_timeline_current_locked(b,context.now) ||
+                !fg_output_timeline_ready(vk_present_ready_ns(b->source_fence),
+                    vk_present_ready_ns(b->fence),b->output_source_deadline_ns,b->display_timeline.deadline_ns))
+            return FG_ADAPTIVE_PRESENT_SUPPRESSED;
+        context.release=b->adaptive_release_ns;
+    }
     pres_slots_observe_real_locked(b,context.now);
     if (b->adaptive_slots && !b->generated)
         return context.window && b->generation==context.generation ?
@@ -7538,6 +7559,56 @@ static void pres_queue_locked(int index) {
     }
     g_pres_q[position%(NPRES*2)]=index;
     if (b->adaptive_epoch) pres_adaptive_wake_locked();
+}
+/* A child GPU fence can finish before its real interval is sealed/harvested.
+ * PENDING is not a destructive completion failure. Sole presenter ownership
+ * survives this bounded retry (or YIELD), including the cached result and all
+ * source/output references. Native READY still goes through normal complete.
+ * The existing QCOM harvest may inspect GL queries. It runs outside both the
+ * window and budget mutexes, only after deadline/real-priority arbitration. */
+static fg_adaptive_present_result pres_output_completion_wait(pres_buf *b) {
+    if (!b->output_timeline || !b->generated || b->job.completion_result)
+        return FG_ADAPTIVE_PRESENT_APPLY;
+    for (;;) {
+        pthread_mutex_lock(&g_win_mu);
+        fg_adaptive_present_result decision=pres_adaptive_decide_locked(b);
+        if (decision==FG_ADAPTIVE_PRESENT_WAIT) decision=pres_adaptive_wait_locked(b);
+        if (decision!=FG_ADAPTIVE_PRESENT_APPLY) {
+            if (decision==FG_ADAPTIVE_PRESENT_YIELD) {
+                if (g_adaptive_presenting==(int)(b-g_pres)) g_adaptive_presenting=-1;
+                pres_queue_locked((int)(b-g_pres));
+            }
+            pthread_mutex_unlock(&g_win_mu);
+            return decision;
+        }
+        pthread_mutex_unlock(&g_win_mu);
+        vk_fg_completion_probe probe=vk_fg_completion_preflight((unsigned)(b-g_pres));
+        if (probe.state==VK_FG_COMPLETION_PENDING) {
+            vk_fg_qcom_try_harvest();
+            probe=vk_fg_completion_preflight((unsigned)(b-g_pres));
+        }
+        pthread_mutex_lock(&g_win_mu);
+        decision=pres_adaptive_decide_locked(b);
+        if (decision==FG_ADAPTIVE_PRESENT_WAIT) decision=pres_adaptive_wait_locked(b);
+        if (decision==FG_ADAPTIVE_PRESENT_APPLY && probe.state==VK_FG_COMPLETION_PENDING) {
+            uint64_t now=host_now_ns(),deadline=b->display_timeline.deadline_ns;
+            uint64_t wake=now+UINT64_C(500000);
+            if (wake>deadline) wake=deadline;
+            pres_adaptive_cond_locked();
+            struct timespec absolute={(time_t)(wake/UINT64_C(1000000000)),
+                (long)(wake%UINT64_C(1000000000))};
+            int error=pthread_cond_timedwait(&g_adaptive_commit_cv,&g_win_mu,&absolute);
+            pthread_mutex_unlock(&g_win_mu);
+            if (error && error!=ETIMEDOUT) DIE("output budget deadline wait: %d",error);
+            continue;
+        }
+        if (decision==FG_ADAPTIVE_PRESENT_YIELD) {
+            if (g_adaptive_presenting==(int)(b-g_pres)) g_adaptive_presenting=-1;
+            pres_queue_locked((int)(b-g_pres));
+        }
+        pthread_mutex_unlock(&g_win_mu);
+        return decision;
+    }
 }
 static int g_win_prerotate, g_win_ubwc, g_win_transform_hint = -1; /* g_win_mu; no hint means the existing identity path */
 /* The existing window mutex serializes lifecycle/canvas changes and snapshots.
@@ -8050,6 +8121,10 @@ static int pres_transaction_set_desired_locked(ASurfaceTransaction *tx, pres_buf
             (unsigned long long)b->desired_ns,(unsigned long long)b->refresh_ns);
         return 0;
     }
+    /* Auto timestamp is a SurfaceFlinger backpressure condition on Android13.
+     * Even setting desired=0 makes it manual. A successful apply resets the
+     * transaction; abandoned staged candidates are deleted by the caller. */
+    if (b->output_timeline) { *admitted_desired=desired; return 1; }
     /* Keep nominal legacy cadence and its existing optional eligibility floor.
      * Scheduler setters and cadence share the same admitted signed encoding. */
     ASurfaceTransaction_setDesiredPresentTime(tx,(int64_t)(b->adaptive_slots ? desired :
@@ -8354,7 +8429,8 @@ static fg_adaptive_present_result pres_transaction(ASurfaceTransaction *tx, pres
     ASurfaceTransaction_setOnComplete(tx, c, pres_complete_cb);
     if (current) {
         uint64_t apply_ns=host_now_ns();
-        if (g_pres_timeline && current->timeline_role) {
+        if (g_pres_timeline && current->timeline_role && (!current->output_timeline ||
+                pres_output_timeline_current_locked(current,apply_ns))) {
             unsigned role=current->timeline_role-1;
             uint64_t deadline=current->display_timeline.deadline_ns;
             uint64_t ready=current->timeline_role==RUNTIME_PRESENT_TIMELINE_REAL ? current->own_ready_ns :
@@ -8389,6 +8465,9 @@ static fg_adaptive_present_result pres_transaction(ASurfaceTransaction *tx, pres
         if (decision==FG_ADAPTIVE_PRESENT_APPLY && current->adaptive_slots &&
                 (!pres_slots_desired(current,&final_desired) || final_desired!=admitted_desired))
             decision=FG_ADAPTIVE_PRESENT_SUPPRESSED;
+        int output_api=current->output_timeline && pres_output_timeline_current_locked(current,host_now_ns());
+        if (current->output_timeline && current->generated && !output_api)
+            decision=FG_ADAPTIVE_PRESENT_SUPPRESSED;
         if (decision!=FG_ADAPTIVE_PRESENT_APPLY) {
             if (g_pres_slot_diag) atomic_store_explicit(&current->diag_apply_ns,0,memory_order_release);
             c->observer->cadence_next--; /* this staged context was never handed off */
@@ -8397,6 +8476,11 @@ static fg_adaptive_present_result pres_transaction(ASurfaceTransaction *tx, pres
             pthread_mutex_unlock(&g_win_mu);
             return decision;
         }
+        if (output_api)
+            g_pres_set_timeline(tx,current->display_timeline.vsync_id);
+        /* A missed/stale real keeps its immutable queue key and uses automatic
+         * presentation without a timeline ID. Generated jobs were rejected by
+         * the final decision above and never get this fallback. */
     }
     /* JOB_TRACE rows / LATTICE or EARLY_APPLY counters only; no decision reads this clock. */
     uint64_t latch_apply_ns=current && current->adaptive_epoch && current->adaptive_slots &&
@@ -8582,7 +8666,8 @@ static fg_adaptive_present_result pres_retire_reserve(pres_buf *b,
         pthread_mutex_unlock(&g_win_mu);
         int error=0;
         if (b->generated) {
-            struct timespec absolute=vk_present_retire_time(b->desired_ns);
+            uint64_t deadline=b->output_timeline ? b->display_timeline.deadline_ns:b->desired_ns;
+            struct timespec absolute=vk_present_retire_time(deadline);
             error=pthread_cond_timedwait(&g_pres_retire_notify_cv,&g_pres_retire_notify_mu,&absolute);
         } else pthread_cond_wait(&g_pres_retire_notify_cv,&g_pres_retire_notify_mu);
         pthread_mutex_unlock(&g_pres_retire_notify_mu);
@@ -9319,6 +9404,11 @@ static void *presenter(void *arg) {
         if (adaptive_decision!=FG_ADAPTIVE_PRESENT_APPLY) {
             pres_adaptive_expire(b,adaptive_decision); continue;
         }
+        adaptive_decision=pres_output_completion_wait(b);
+        if (adaptive_decision==FG_ADAPTIVE_PRESENT_YIELD) continue;
+        if (adaptive_decision!=FG_ADAPTIVE_PRESENT_APPLY) {
+            pres_adaptive_expire(b,adaptive_decision); continue;
+        }
         if (b->generated) {
             vk_present_job_completion generated_completion=vk_present_job_complete(&b->job,(unsigned)i,pres_fg_complete);
             int output_ok=generated_completion.accepted;
@@ -9491,7 +9581,7 @@ static void *presenter(void *arg) {
                         vk_present_turns_transform((4-b->rotation)&3));
                     ASurfaceTransaction_setBufferTransparency(tx, surface, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
                     ASurfaceTransaction_setBufferDataSpace(tx, surface, ADATASPACE_SRGB);
-                    if (use_timeline && !b->adaptive_slots)
+                    if (use_timeline && !b->adaptive_slots && !b->output_timeline)
                         g_pres_set_timeline(tx,b->display_timeline.vsync_id);
                     ASurfaceTransaction_setBuffer(tx, surface, g_ahb[i].buffer, -1);   /* GPU fence was waited above */
                     uint64_t setup_ns = setup_start ? host_now_ns() - setup_start : 0;
@@ -9656,10 +9746,9 @@ static int pres_image(uint32_t w, uint32_t h, VkFormat f) {   /* the window-size
     fprintf(stderr, "[nvn-vk] window picture %ux%u\n", w, h);
     return 1;
 }
-static void pres_enqueue(int i) {
+static void pres_enqueue_locked(int i) {
     pres_buf *b = &g_pres[i];
     vk_present_job_begin(&b->job);
-    pthread_mutex_lock(&g_win_mu);
     if (b->refresh_ns) {
         atomic_store_explicit(&b->credited, 1, memory_order_relaxed);
         runtime_android_present_credit(1);
@@ -9670,7 +9759,48 @@ static void pres_enqueue(int i) {
     }
     if (g_pres_trace || g_pres_slot_diag || g_pres_timeline || fg_status_selected()) b->enqueue_ns=host_now_ns();
     pres_queue_locked(i);
-    pthread_cond_signal(&g_pres_cv); pthread_mutex_unlock(&g_win_mu);
+    pthread_cond_signal(&g_pres_cv);
+}
+static void pres_enqueue(int i) {
+    pthread_mutex_lock(&g_win_mu);
+    pres_enqueue_locked(i);
+    pthread_mutex_unlock(&g_win_mu);
+}
+/* The new reservation and enqueue share the publication mutex. An early GEN
+ * apply cannot advance the floor between these operations. Only NEW real
+ * work shifts; existing jobs and simulation anchors are immutable. */
+static int pres_output_enqueue(int i, runtime_present_timelines *clock,
+        fg_output_timeline_reservation *reservation) {
+    pres_buf *b=&g_pres[i];
+    pthread_mutex_lock(&g_win_mu);
+    uint64_t now=host_now_ns();
+    uint64_t floor=g_output_window_generation==b->generation ? g_output_last_real_ns:0;
+    if (g_adaptive_publication.generation==b->generation && g_adaptive_publication.last_slot>floor)
+        floor=g_adaptive_publication.last_slot;
+    int admitted=g_pres_timeline && b->zero && g_win && b->generation==g_win_generation &&
+        runtime_present_timeline_display_allowed(runtime_android_output_timeline_display_id(),g_win_display_id) &&
+        runtime_android_output_timelines(clock) &&
+        fg_output_timeline_reserve(clock,now,vk_fg_lead_refreshes(),floor,reservation);
+    if (admitted) {
+        b->display_timeline=reservation->real;
+        b->timeline_role=RUNTIME_PRESENT_TIMELINE_REAL;
+        b->timeline_display=g_win_display_id;
+        b->output_clock_generation=reservation->generation;
+        b->desired_ns=b->copy_open_ns=reservation->real.expected_ns;
+        b->refresh_ns=reservation->refresh_ns; b->interval=1;
+    } else {
+        /* This is only a logical ordering key, never an invented API entry.
+         * Automatic real presentation remains available without waiting for
+         * the API clock, and no synthetic work is granted from this fallback. */
+        if (!now || now>(uint64_t)INT64_MAX || floor>=(uint64_t)INT64_MAX) {
+            b->desired_ns=b->copy_open_ns=0; b->discard=1;
+        } else b->desired_ns=b->copy_open_ns=now>floor ? now : floor+1;
+        b->refresh_ns=0; b->interval=0;
+    }
+    g_output_window_generation=b->generation; g_output_last_real_ns=b->desired_ns;
+    pres_enqueue_locked(i);
+    pthread_mutex_unlock(&g_win_mu);
+    return admitted;
 }
 /* Snapshot immutable producer metadata and atomic observer timestamps only on
  * exhaustion, once per 300-real reporting group. No waits, readback or heap
@@ -9848,12 +9978,17 @@ generated_enqueue:
         b->timeline_role=timeline && timeline->expected_ns ? RUNTIME_PRESENT_TIMELINE_GENERATED:0;
         if (b->timeline_role) b->display_timeline=*timeline;
     }
+    b->output_timeline=real->output_timeline;
+    b->output_clock_generation=real->output_clock_generation;
+    b->output_source_deadline_ns=real->display_timeline.deadline_ns;
+    b->timeline_display=real->timeline_display;
     b->source_slot=real->desired_ns; b->generated=output_ok?1:2; b->prediction=(runtime_present_prediction){0};
     b->discard=0;
     b->adaptive_epoch=real->adaptive_epoch;
     b->adaptive_slots=(unsigned)prepare_slots;
     b->adaptive_slot=(fgs_slot){0}; b->adaptive_token=0;
-    b->adaptive_release_ns=0; b->adaptive_latch_kind=0;
+    b->adaptive_release_ns=b->output_timeline && timeline ? fg_output_timeline_release(*timeline):0;
+    b->adaptive_latch_kind=0;
     atomic_store_explicit(&b->adaptive_suppressed,0,memory_order_relaxed);
     b->interpolated=interpolating;
     g_pres_qcom[i]=vk_fg_qcom_picture();
@@ -10093,13 +10228,20 @@ static void present_window(const tex_t *t, double period, const int crop[4]) {
         g_guest_extent_diag=e && !strcmp(e,"1");
         e=getenv("TOTK_GUEST_EXTENT_CACHE"); g_guest_extent_cached=!(e && !strcmp(e,"0"));
 #ifdef __ANDROID__
-        if (vk_fg_locked() && runtime_android_present_timeline_active()) {
+        g_pres_output_timeline=fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),getenv("TOTK_FRAMEGEN_ENGINE"),
+            getenv("TOTK_FG_ADAPTIVE_SLOTS"),getenv("TOTK_FG_OUTPUT_HZ"));
+        if ((vk_fg_locked() && runtime_android_present_timeline_active()) ||
+                (g_pres_output_timeline && runtime_android_output_timeline_active())) {
             g_pres_set_timeline=(void (*)(ASurfaceTransaction *,int64_t))
                 dlsym(RTLD_DEFAULT,"ASurfaceTransaction_setFrameTimeline");
             g_pres_timeline=g_pres_set_timeline!=NULL;
-            LOGV("[present-timeline] presenter=%s; locked AHB pairs only; lead=%u; existing buffer/flight bounds retained",
-                g_pres_timeline?"admitted":"unavailable (legacy)",vk_fg_lead_refreshes());
+            LOGV("[present-timeline] presenter=%s policy=%s; lead=%u; existing buffer/flight bounds retained",
+                g_pres_timeline?"admitted":"unavailable",g_pres_output_timeline?"Lab output":"locked pair",vk_fg_lead_refreshes());
         }
+        if (g_pres_output_timeline)
+            FG_STATUS_LOG("[framegen-output-timeline] API=%s automatic-timestamps=1 lead=%u guard-ns=%llu; real fallback without API ID, children require immutable API deadlines and native completion; transaction capacity unchanged",
+                g_pres_timeline?"admitted":"unavailable",vk_fg_lead_refreshes(),
+                (unsigned long long)FG_OUTPUT_TIMELINE_GUARD_NS);
 #endif
         if (vk_fg_locked()) LOGV("[framegen-pacing] locked%s: at most two future transactions with runtime backpressure guard, lead=%u physical refreshes; intentional image latency about%.3f ms at60Hz; %d bounded slots; defaults/other modes unchanged",
             vk_fg_qcom_active() ? " qcom extrapolation" : "",
@@ -10267,6 +10409,9 @@ enqueue:
     b->prediction = prediction; b->prediction_done = 0; b->ready_ns = 0;
     b->auto_frame = auto_frame; b->auto_done = 0; b->auto_cadence = auto_cadence;
     b->generated = b->interpolated = 0; b->source_fence = b->source_slot = 0;
+    b->output_timeline=(unsigned)g_pres_output_timeline;
+    b->output_clock_generation=b->output_source_deadline_ns=0;
+    b->display_timeline=(runtime_present_timeline_entry){.vsync_id=-1};
     if (g_pres_timeline) {
         b->timeline_role=0; b->timeline_display=-1;
 #ifdef __ANDROID__
@@ -10331,7 +10476,7 @@ enqueue:
          * or advance the legacy lattice, and never adjust its immutable S/D. */
         b->desired_ns = b->copy_open_ns = prediction.slot_ns;
         b->refresh_ns = prediction.refresh_ns; b->interval = prediction.interval;
-    } else if (!predict) pres_slot_reserve(b, period);
+    } else if (!predict && !b->output_timeline) pres_slot_reserve(b, period);
     { static unsigned last_interval; static int have;
       if (!have || last_interval != b->interval)
           LOGV("[fps-policy] frame %llu presenter effective interval %u -> %u; requested %.3f ms refresh %.3f ms path=%s plan=%llu (0=legacy; immutable queued slot, no guest writer)",
@@ -10346,6 +10491,14 @@ enqueue:
     if (vk_fg_adaptive()) {
         runtime_fps_adaptive_frame stamp=b->adaptive_slots?slot_stamp:runtime_fps_adaptive_snapshot();
         b->adaptive_epoch=stamp.epoch;
+        runtime_present_timelines output_clock={0};
+        fg_output_timeline_reservation output_reservation={0};
+        /* mtl_present retains vk_rec_lock through this function and every
+         * child recording. Only that producer writes reservation payload;
+         * retirement may clear busy but cannot reuse these fields. Child
+         * allocation also excludes b even if the real retires unusually fast.
+         * The Lab presenter never rekeys this real's immutable API tuple. */
+        int output_admitted=b->output_timeline ? pres_output_enqueue(i,&output_clock,&output_reservation):0;
         /* The simulated image at t_last is displayed at this real slot; map
          * its simulation clock there, not to GPU/render completion time. */
         unsigned state=b->adaptive_slots?slot_state:fg_adaptive_observe(&g_adaptive_policy,
@@ -10361,12 +10514,21 @@ enqueue:
         g_adaptive_stats.real++;
         if (!g_adaptive_stats.first_ns) g_adaptive_stats.first_ns=stamp.anchor_ns;
         g_adaptive_stats.last_ns=stamp.anchor_ns;
-        pres_enqueue(i);
-        if (adaptive_lease && planned && state==FG_ADAPTIVE_ACTIVE && vk_fg_qcom_active() && vk_fg_enabled()) {
+        if (!b->output_timeline) pres_enqueue(i);
+        if (adaptive_lease && planned && (!b->output_timeline || output_admitted) &&
+                state==FG_ADAPTIVE_ACTIVE && vk_fg_qcom_active() && vk_fg_enabled()) {
             uint64_t target=fg_adaptive_first_slot(b->desired_ns,b->refresh_ns,host_now_ns());
             uint64_t source_interval=g_adaptive_policy.current.anchor_ns-g_adaptive_policy.previous.anchor_ns;
+            runtime_present_timeline_entry children[FG_OUTPUT_TIMELINE_CHILDREN];
+            if (b->output_timeline)
+                planned=fg_output_timeline_children(&output_clock,&output_reservation,source_interval,planned,children);
             for (unsigned n=0;n<planned && (target || requested_output);n++) {
-                if (requested_output) {
+                const runtime_present_timeline_entry *child=NULL;
+                if (b->output_timeline) {
+                    child=&children[n];
+                    if (host_now_ns()>=child->deadline_ns) continue;
+                    target=child->expected_ns;
+                } else if (requested_output) {
                     target=fg_output_child_target(b->desired_ns,b->refresh_ns,source_interval,
                         planned,n,host_now_ns());
                     /* Expired attempts are forfeited. Do not slide them onto a
@@ -10378,7 +10540,7 @@ enqueue:
                     g_adaptive_stats.refused[FG_ADAPTIVE_HORIZON]++; break;
                 }
                 uint64_t before=atomic_load_explicit(&g_fg_generated,memory_order_relaxed);
-                present_generated(t,x,srgb,b,ow,oh,crop,target,NULL,phase,0);
+                present_generated(t,x,srgb,b,ow,oh,crop,target,child,phase,0);
                 if (atomic_load_explicit(&g_fg_generated,memory_order_relaxed)!=before) {
                     unsigned bin=(unsigned)(phase*4); if (bin>3) bin=3;
                     g_adaptive_stats.phase[bin]++; g_adaptive_stats.generated++;

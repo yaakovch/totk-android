@@ -1,0 +1,123 @@
+/* Production API-entry policy only; no Android, GPU, or scanout simulation. */
+#include "framegen_output_timeline.h"
+#include "framegen_adaptive.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+static unsigned checks;
+#define CHECK(x) do { checks++; if (!(x)) { fprintf(stderr,"line %d: %s\n",__LINE__,#x); exit(1); } } while (0)
+#define BASE UINT64_C(1000000000)
+#define PERIOD UINT64_C(8333333)
+static runtime_present_timelines snapshot(void) {
+    runtime_present_timelines c={.frame_ns=BASE,.sampled_ns=BASE+500000,
+        .generation=9,.refresh_ns=PERIOD,.count=10};
+    for (unsigned i=0;i<c.count;i++) {
+        uint64_t expected=BASE+20000000+i*PERIOD+(i?i*1500:0);
+        c.entries[i]=(runtime_present_timeline_entry){expected,expected-9500000,
+            i ? (int64_t)(1000-i*7) : 0};
+    }
+    return c;
+}
+int main(void) {
+    CHECK(fg_output_timeline_selected("adaptive","qcom","0","120"));
+    CHECK(fg_output_timeline_selected("adaptive","qcom",NULL,"73"));
+    CHECK(!fg_output_timeline_selected("adaptive","qcom","1","120"));
+    CHECK(!fg_output_timeline_selected("adaptive","qcom","bad","120"));
+    CHECK(!fg_output_timeline_selected("locked","qcom","0","120"));
+    CHECK(!fg_output_timeline_selected("adaptive","lsfg","0","120"));
+    CHECK(!fg_output_timeline_selected("adaptive","qcom","0",NULL));
+    CHECK(!fg_output_timeline_selected("adaptive","qcom","0","0120"));
+    CHECK(fg_output_timeline_request(NULL)==1 && fg_output_timeline_request("1")==1);
+    CHECK(fg_output_timeline_request("0")==0 && fg_output_timeline_request("true")==-1);
+    runtime_present_timelines c=snapshot();
+    const uint64_t now=BASE+1000000;
+    fg_output_timeline_reservation real={0},saved;
+    CHECK(fg_output_timeline_reserve(&c,now,1,0,&real));
+    CHECK(real.index==0 && real.real.vsync_id==0 && real.generation==c.generation);
+    CHECK(!memcmp(&real.real,&c.entries[0],sizeof real.real));
+    saved=real;
+    CHECK(fg_output_timeline_reserve(&c,now,2,0,&real));
+    CHECK(real.index==1); /* Real deadline, not expected time, provides GPU lead. */
+    CHECK(fg_output_timeline_reserve(&c,now,1,c.entries[2].expected_ns,&real));
+    CHECK(real.index==3); /* A committed child is a publication floor. */
+    CHECK(fg_output_timeline_reserve(&c,now,1,c.entries[2].expected_ns+1000,&real));
+    CHECK(real.index==3); /* Recalibration drift cannot reclaim the same refresh. */
+    CHECK(fg_output_timeline_reserve(&c,now,1,c.entries[3].expected_ns-1000,&real));
+    CHECK(real.index==4);
+    for (unsigned kind=0;kind<11;kind++) {
+        runtime_present_timelines bad=c;
+        switch (kind) {
+        case 0: bad.count=0; break;
+        case 1: bad.preferred=bad.count; break;
+        case 2: bad.frame_ns=now-2*PERIOD-1; break;
+        case 3: bad.sampled_ns=now+1; break;
+        case 4: bad.entries[2].vsync_id=-1; break;
+        case 5: bad.entries[2].vsync_id=bad.entries[1].vsync_id; break;
+        case 6: bad.entries[2].deadline_ns=bad.entries[2].expected_ns+1; break;
+        case 7: bad.entries[2].expected_ns=bad.entries[1].expected_ns; break;
+        case 8: bad.generation=0; break;
+        case 9: bad.refresh_ns=UINT64_C(11111111); break;
+        case 10: bad.count=RUNTIME_PRESENT_TIMELINE_CAPACITY+1; break;
+        }
+        real=saved;
+        CHECK(!fg_output_timeline_reserve(&bad,now,1,0,&real));
+        CHECK(!memcmp(&real,&saved,sizeof real)); /* Refusal never changes a reservation. */
+    }
+    real=saved;
+    CHECK(!fg_output_timeline_reserve(&c,now,0,0,&real));
+    CHECK(!fg_output_timeline_reserve(&c,now,3,0,&real));
+    CHECK(!fg_output_timeline_reserve(&c,now,1,UINT64_MAX,&real));
+    const uint64_t interval=4*PERIOD;
+    for (unsigned count=1;count<=3;count++) {
+        runtime_present_timeline_entry children[4];
+        CHECK(fg_output_timeline_children(&c,&real,interval,count,children)==count);
+        unsigned indices[3][3]={{2,0,0},{1,3,0},{1,2,3}};
+        fg_adaptive_policy phase={.previous={.sim_ns=100,.anchor_ns=BASE-interval},
+            .current={.sim_ns=200,.anchor_ns=BASE},.display_anchor_ns=real.real.expected_ns,
+            .state=FG_ADAPTIVE_ACTIVE};
+        for (unsigned n=0;n<count;n++) {
+            CHECK(!memcmp(&children[n],&c.entries[indices[count-1][n]],sizeof children[n]));
+            float value=-1;
+            CHECK(fg_adaptive_phase(&phase,children[n].expected_ns,0,&value));
+            float exact=(float)(children[n].expected_ns-real.real.expected_ns)/(float)interval;
+            CHECK(fabsf(value-exact)<0.000001f);
+            CHECK(phase.current.anchor_ns==BASE); /* Display lead never rewrites simulation. */
+        }
+    }
+    runtime_present_timeline_entry children[4]={{.vsync_id=-99}};
+    CHECK(!fg_output_timeline_children(&c,&real,interval,4,children));
+    CHECK(children[0].vsync_id==-99);
+    /* Arbitrary-rate count grants select real entries; the helper never earns
+     * extra grants and never rounds a nominal period into a fabricated ID. */
+    for (uint64_t dt=2*PERIOD;dt<=UINT64_C(40000000);dt+=111111) {
+        for (unsigned count=1;count<=4;count++) {
+            unsigned got=fg_output_timeline_children(&c,&real,dt,count,children);
+            CHECK(!got || got==count);
+            for (unsigned n=0;n<got;n++) {
+                CHECK(children[n].expected_ns>real.real.expected_ns);
+                CHECK(children[n].expected_ns-real.real.expected_ns<dt);
+                CHECK(!n || children[n].expected_ns>children[n-1].expected_ns);
+                int found=0;
+                for (unsigned j=1;j<c.count;j++)
+                    if (!memcmp(&children[n],&c.entries[j],sizeof children[n])) found=1;
+                CHECK(found);
+            }
+        }
+    }
+    CHECK(fg_output_timeline_current(&c,c.generation,c.refresh_ns,0,0,real.real,now));
+    CHECK(!fg_output_timeline_current(&c,c.generation+1,c.refresh_ns,0,0,real.real,now));
+    CHECK(!fg_output_timeline_current(&c,c.generation,c.refresh_ns,0,1,real.real,now));
+    CHECK(!fg_output_timeline_current(&c,c.generation,c.refresh_ns,-1,0,real.real,now));
+    CHECK(!fg_output_timeline_current(&c,c.generation,c.refresh_ns,0,0,real.real,real.real.deadline_ns));
+    runtime_present_timelines newer=c;
+    for (unsigned i=0;i<newer.count;i++) newer.entries[i].vsync_id+=3000;
+    CHECK(fg_output_timeline_current(&newer,c.generation,c.refresh_ns,0,0,real.real,now));
+    CHECK(real.real.vsync_id==0); /* Later callback does not rewrite the reserved ID. */
+    CHECK(fg_output_timeline_release(real.real)==real.real.deadline_ns-1000000);
+    CHECK(fg_output_timeline_ready(10,20,11,21));
+    CHECK(!fg_output_timeline_ready(0,20,11,21));
+    CHECK(!fg_output_timeline_ready(11,20,11,21));
+    CHECK(!fg_output_timeline_ready(10,21,11,21));
+    printf("output API timeline: %u checks passed (CPU policy only)\n",checks);
+    return 0;
+}

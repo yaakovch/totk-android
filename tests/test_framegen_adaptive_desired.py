@@ -50,7 +50,8 @@ class FramegenAdaptiveDesired(unittest.TestCase):
         admission = ''.join(production_function(source, name) for name in (
             'pres_slots_desired', 'pres_slots_end_locked',
             'pres_slots_real_fallback_locked', 'pres_slots_stage_real_locked',
-            'pres_transaction_set_desired_locked', 'pres_adaptive_job'))
+            'pres_transaction_set_desired_locked', 'pres_adaptive_job',
+            'pres_output_timeline_current_locked'))
         transaction = production_function(source, 'pres_transaction')
         probe = directory / 'probe.c'
         probe.write_text(PRELUDE + admission + TRANSACTION_SUPPORT + transaction + MAIN)
@@ -120,6 +121,11 @@ class FramegenAdaptiveDesired(unittest.TestCase):
         self.assertIn('ASurfaceTransaction_setDesiredPresentTime(',
                       production_function(source, 'pres_transaction_set_desired_locked'))
 
+    def test_lab_timelines_preserve_automatic_timestamp_and_exact_zero_id(self):
+        for name in ('lab-real', 'lab-child', 'lab-real-stale', 'lab-child-stale',
+                     'lab-real-missing', 'lab-child-missing', 'lab-real-late', 'lab-child-late'):
+            self.run_case(name)
+
 
 PRELUDE = r'''
 #define _POSIX_C_SOURCE 200809L
@@ -136,6 +142,7 @@ PRELUDE = r'''
 #include "vk_present_slots.h"
 #include "framegen_adaptive_slots.h"
 #include "framegen_adaptive_present.h"
+#include "framegen_output_timeline.h"
 #define NPRES 2
 #define DIE(...) abort()
 #define CHECK(condition) do { if (!(condition)) { \
@@ -151,6 +158,8 @@ typedef struct {
     _Atomic uint64_t diag_apply_ns;
     fgs_slot adaptive_slot;
     runtime_present_timeline_entry display_timeline;
+    unsigned output_timeline; int zero,timeline_display;
+    uint64_t output_clock_generation,output_source_deadline_ns;
     identity prediction, auto_frame;
 } pres_buf;
 typedef struct { int unused; } ASurfaceTransaction;
@@ -195,6 +204,8 @@ static uint64_t fixture_now=UINT64_C(1000000000);
 static runtime_present_timelines fixture_clock;
 static int fixture_active=1, fixture_clock_present=1, routed_cancellations;
 static unsigned setters, applies, callbacks, zero_setters, nonpositive_setters;
+static unsigned timeline_setters;
+static int64_t timeline_value;
 static int64_t setter_value;
 static int mutate_final;
 static char fixture_logs[4096];
@@ -211,6 +222,14 @@ int runtime_android_adaptive_slots_display_id(void) { return 0; }
 int runtime_android_adaptive_slot_timelines(runtime_present_timelines *out) {
     if (!fixture_clock_present) return 0;
     *out=fixture_clock; return 1;
+}
+int runtime_android_output_timeline_display_id(void) { return fixture_active ? 0:-1; }
+int runtime_android_output_timelines(runtime_present_timelines *out) {
+    if (!fixture_clock_present) return 0;
+    *out=fixture_clock; return 1;
+}
+static void g_pres_set_timeline(ASurfaceTransaction *tx,int64_t value) {
+    (void)tx; timeline_setters++; timeline_value=value;
 }
 static void pres_slots_route_locked(const fgs_batch *batch) {
     routed_cancellations+=(int)batch->cancel_count;
@@ -235,6 +254,7 @@ TRANSACTION_SUPPORT = r'''
 static fg_adaptive_present_result pres_adaptive_decide_locked(pres_buf *b) {
     if (mutate_final==1) b->desired_ns=(uint64_t)INT64_MAX+1;
     if (mutate_final==2) b->desired_ns-=1;
+    if (mutate_final==3) fixture_clock.generation++;
     return FG_ADAPTIVE_PRESENT_APPLY;
 }
 static void ASurfaceTransaction_apply(ASurfaceTransaction *tx) { (void)tx; applies++; }
@@ -345,6 +365,26 @@ int main(int argc,char **argv) {
         CHECK(setters==1 && applies==1 && latch_reanchors==fixture_latch && latch_applied==1);
         CHECK(latch_apply_ns==fixture_now && latch_publication_ns==fixture_now);
         CHECK(b->adaptive_slot.target_ns==UINT64_C(5000000000) && setter_value==INT64_C(4999999999));
+    } else if (!strncmp(argv[1],"lab-",4)) {
+        b->adaptive_slots=0; b->output_timeline=1; b->zero=1;
+        b->generated=strstr(argv[1],"child")!=NULL;
+        b->timeline_role=b->generated ? RUNTIME_PRESENT_TIMELINE_GENERATED:RUNTIME_PRESENT_TIMELINE_REAL;
+        b->output_clock_generation=fixture_clock.generation; g_pres_timeline=1;
+        b->desired_ns=fixture_now+2*b->refresh_ns;
+        b->display_timeline=(runtime_present_timeline_entry){b->desired_ns,fixture_now+b->refresh_ns,0};
+        fixture_clock.frame_ns=fixture_now-1000000; fixture_clock.sampled_ns=fixture_now-500000;
+        fixture_clock.entries[0]=b->display_timeline;
+        if (strstr(argv[1],"stale")) mutate_final=3;
+        if (strstr(argv[1],"missing")) fixture_clock_present=0;
+        if (strstr(argv[1],"late")) fixture_now=b->display_timeline.deadline_ns;
+        int unavailable=mutate_final || !fixture_clock_present || strstr(argv[1],"late");
+        int refused=b->generated && unavailable;
+        CHECK(run(b,&c)==(refused ? FG_ADAPTIVE_PRESENT_SUPPRESSED:FG_ADAPTIVE_PRESENT_APPLY));
+        CHECK(!setters && !zero_setters && !nonpositive_setters); /* No setter, including zero. */
+        CHECK(applies==(unsigned)!refused && timeline_setters==(unsigned)!unavailable);
+        CHECK(!timeline_setters || timeline_value==0); /* Zero is a valid API ID. */
+        CHECK(b->desired_ns==b->display_timeline.expected_ns); /* Late real was not retimed. */
+        if (refused) CHECK(!o.cadence_next && !c.current && c.done);
     } else if (!strcmp(argv[1],"legacy")) {
         b->adaptive_slots=0; b->adaptive_epoch=0; b->generated=0;
         b->desired_ns=UINT64_C(123456789); g_pres_floor_ns=1; g_pres_guard_ns=125000;
