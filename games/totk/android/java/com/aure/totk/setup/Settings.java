@@ -87,6 +87,7 @@ final class Settings {
         "TOTK_FRAME_LAG=0", "TOTK_FPS_AUTO=0", "TOTK_UNCAPPED=0", "DM_PRESENT_HZ=120",
         "DM_PRESENT_INTERVAL=game", "TOTK_PRESENT_SLOTS=1", "TOTK_VK_PRESENT=ahb", "TOTK_ACQUIRE_SLACK=0",
         "TOTK_ACQUIRE_CLOCK=0", "TOTK_PACE=0", "TOTK_ASYNC_REPLAY=0", "TOTK_FG_ADAPTIVE_SLOTS=0",
+        "TOTK_FG_ASYNC_RETIRE=on", "TOTK_FG_ADAPTIVE_BACKPRESSURE=request",
         "TOTK_FRAME_RATE_HINT=1", "TOTK_FRAME_RATE_HINT_HZ=120"};
     /** Own 33.3 ms producer with fixed two-refresh slots on a 60 Hz display; no guest interval-3 holds. */
     private static final String[] ONE_TICK_THIRTY_BLOCK = {

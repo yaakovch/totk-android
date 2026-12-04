@@ -5,6 +5,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.StandardCopyOption;
 
 /** The settings actually read by this game process, independent of later menu edits.
@@ -47,11 +48,29 @@ public final class GameSettings {
     /** Called only while the authoritative native game lock says GAME. A missing, legacy, unreadable or stale
      * snapshot requires a restart; the setup process cannot claim that newly written settings are already active. */
     public static boolean matches(File filesDir, int pid, String expectedEnv) {
-        if (pid <= 0 || expectedEnv == null) return false;
+        return matchReason(filesDir, pid, expectedEnv).equals("match");
+    }
+
+    /** Bounded callers may log this result. It contains identities/lengths only, never environment contents. */
+    public static String matchReason(File filesDir, int pid, String expectedEnv) {
+        if (pid <= 0) return "process-missing";
+        if (expectedEnv == null) return "selection-missing";
+        String record;
         try {
-            String expected = VERSION + "\n" + pid + "\n" + processStart(pid) + "\n" + expectedEnv;
-            return expected.equals(new String(Files.readAllBytes(new File(filesDir, "state/" + SNAPSHOT).toPath()), StandardCharsets.UTF_8));
-        } catch (IOException | SecurityException unavailable) { return false; }
+            record = new String(Files.readAllBytes(new File(filesDir, "state/" + SNAPSHOT).toPath()), StandardCharsets.UTF_8);
+        } catch (NoSuchFileException missing) { return "snapshot-missing"; }
+        catch (IOException | SecurityException unavailable) { return "snapshot-read-" + unavailable.getClass().getSimpleName(); }
+        String[] lines = record.split("\n", 4);
+        if (lines.length != 4 || !lines[0].equals(VERSION) || !lines[1].matches("[0-9]+")
+                || !lines[2].matches("[0-9]+")) return "snapshot-invalid";
+        if (!lines[1].equals(String.valueOf(pid))) return "pid-mismatch recorded=" + lines[1];
+        String start;
+        try { start = processStart(pid); }
+        catch (IOException | SecurityException unavailable) { return "identity-read-" + unavailable.getClass().getSimpleName(); }
+        if (!start.equals(lines[2])) return "identity-mismatch";
+        return expectedEnv.equals(lines[3]) ? "match" : "environment-mismatch selected-bytes="
+                + expectedEnv.getBytes(StandardCharsets.UTF_8).length + " recorded-bytes="
+                + lines[3].getBytes(StandardCharsets.UTF_8).length;
     }
 
     /** Linux field 22 distinguishes a reused PID from the process that captured the settings. The comm field can

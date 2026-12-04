@@ -23,7 +23,8 @@ ALLOWED = {'TOTK_FPS60', 'TOTK_GPU_TIME', 'TOTK_FRAMEGEN', 'TOTK_REALTIME', 'TOT
            'TOTK_AUTOLOAD', 'TOTK_VK_SPLIT_PASS_DRAWS', 'TOTK_ADPF_GPU', 'TOTK_FPS60_HYSTERESIS',
            'TOTK_UNCAPPED', 'TOTK_UNCAPPED_HZ', 'TOTK_UNCAPPED_INTERVAL', 'TOTK_UNCAPPED_DISPLAY_LOCK',
            'TOTK_FRAME_RATE_HINT', 'TOTK_FRAME_RATE_HINT_HZ',
-           'TOTK_FRAMEGEN_ENGINE', 'TOTK_FG_ADAPTIVE_SLOTS', 'TOTK_FG_OUTPUT_HZ', 'TOTK_FG_REAL_CAP_HZ'}
+           'TOTK_FRAMEGEN_ENGINE', 'TOTK_FG_ADAPTIVE_SLOTS', 'TOTK_FG_OUTPUT_HZ', 'TOTK_FG_REAL_CAP_HZ',
+           'TOTK_FG_ASYNC_RETIRE', 'TOTK_FG_ADAPTIVE_BACKPRESSURE'}
 FRONTEND = TOTK / 'runtime/frontend_android.c'
 FRAMEGEN = ['TOTK_FPS60=0', 'TOTK_FRAMEGEN=locked', 'TOTK_REALTIME=1', 'TOTK_FRAME_LAG=0', 'TOTK_FPS_AUTO=0', 'DM_PRESENT_HZ=60',
             'DM_PRESENT_INTERVAL=game', 'TOTK_PRESENT_SLOTS=1', 'TOTK_VK_PRESENT=ahb', 'TOTK_ACQUIRE_SLACK=0',
@@ -38,6 +39,7 @@ MULTI_TIMING = {
     'DM_PRESENT_HZ': '120', 'DM_PRESENT_INTERVAL': 'game', 'TOTK_PRESENT_SLOTS': '1',
     'TOTK_VK_PRESENT': 'ahb', 'TOTK_ACQUIRE_SLACK': '0', 'TOTK_ACQUIRE_CLOCK': '0',
     'TOTK_PACE': '0', 'TOTK_ASYNC_REPLAY': '0', 'TOTK_FG_ADAPTIVE_SLOTS': '0',
+    'TOTK_FG_ASYNC_RETIRE': 'on', 'TOTK_FG_ADAPTIVE_BACKPRESSURE': 'request',
     'TOTK_FRAME_RATE_HINT': '1', 'TOTK_FRAME_RATE_HINT_HZ': '120',
 }
 THIRTY = ['TOTK_FPS60=1', 'TOTK_REALTIME=1', 'TOTK_UNCAPPED=1', 'TOTK_UNCAPPED_HZ=30', 'TOTK_UNCAPPED_INTERVAL=1',
@@ -507,6 +509,19 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(self.run_probe(f'latencyhint QCS8550 frame_gen={mode}'), ['Set by frame generation'])
             self.assertEqual(self.run_probe(f'preset frame_gen={mode}'), ['custom'])
 
+    def test_bounded_retirement_is_requested_only_by_the_new_qcom_profiles(self):
+        requests = ['TOTK_FG_ASYNC_RETIRE=on', 'TOTK_FG_ADAPTIVE_BACKPRESSURE=request']
+        for mode in MULTI_FRAMEGEN:
+            for line in requests:
+                self.assertIn(line, self.env(frame_gen=mode))
+        for rate in ('30', '40', '60', 'unlimited'):
+            for legacy in ('off', 'on'):
+                for soc in (None, 'QCS8550', 'CQ7790S', 'CQ8725S'):
+                    with self.subTest(rate=rate, mode=legacy, soc=soc):
+                        env = self.env(soc=soc, frame_rate=rate, frame_gen=legacy)
+                        self.assertFalse(any(line.startswith(('TOTK_FG_ASYNC_RETIRE=',
+                                                              'TOTK_FG_ADAPTIVE_BACKPRESSURE=')) for line in env))
+
     def test_multi_framegen_option_migration_cycle_and_rate_constraints(self):
         choices = ('off', 'on', 'qcom2x', 'qcom3x', 'qcom4x', 'adaptive')
         for index, mode in enumerate(choices):
@@ -665,7 +680,8 @@ class SettingsTests(unittest.TestCase):
         source = FRONTEND.read_text()
         parser = source[source.index('static const char *const settings_keys[] = {'):
                         source.index('static void env_default(')]
-        keys = ('TOTK_FRAMEGEN_ENGINE', 'TOTK_FG_ADAPTIVE_SLOTS', 'TOTK_FG_OUTPUT_HZ', 'TOTK_FG_REAL_CAP_HZ')
+        keys = ('TOTK_FRAMEGEN_ENGINE', 'TOTK_FG_ADAPTIVE_SLOTS', 'TOTK_FG_OUTPUT_HZ', 'TOTK_FG_REAL_CAP_HZ',
+                'TOTK_FG_ASYNC_RETIRE', 'TOTK_FG_ADAPTIVE_BACKPRESSURE')
         with tempfile.TemporaryDirectory(prefix='totk-multi-framegen-parser-') as temp:
             directory = Path(temp)
             probe, binary = directory / 'probe.c', directory / 'probe'
@@ -679,15 +695,18 @@ class SettingsTests(unittest.TestCase):
                            check=True, capture_output=True, text=True)
             menu, developer = directory / 'settings.env', directory / 'totk.env'
             menu.write_text(self.run_probe('env en-GB frame_gen=adaptive frame_gen_target=73')[0].replace('|', '\n'))
-            developer.write_text('TOTK_FG_OUTPUT_HZ=90\nTOTK_FG_REAL_CAP_HZ=30\n')
+            developer.write_text('TOTK_FG_OUTPUT_HZ=90\nTOTK_FG_REAL_CAP_HZ=30\n'
+                                 'TOTK_FG_ASYNC_RETIRE=off\nTOTK_FG_ADAPTIVE_BACKPRESSURE=serial\n')
             result = subprocess.run([str(binary), str(menu), str(developer), *keys],
                                     check=True, capture_output=True, text=True)
             self.assertNotIn('ignored', result.stderr)
             self.assertEqual(result.stdout.splitlines(), [
                 'menu TOTK_FRAMEGEN_ENGINE=qcom', 'menu TOTK_FG_ADAPTIVE_SLOTS=0',
                 'menu TOTK_FG_OUTPUT_HZ=73', 'menu TOTK_FG_REAL_CAP_HZ=60',
+                'menu TOTK_FG_ASYNC_RETIRE=on', 'menu TOTK_FG_ADAPTIVE_BACKPRESSURE=request',
                 'developer TOTK_FRAMEGEN_ENGINE=qcom', 'developer TOTK_FG_ADAPTIVE_SLOTS=0',
-                'developer TOTK_FG_OUTPUT_HZ=90', 'developer TOTK_FG_REAL_CAP_HZ=30'])
+                'developer TOTK_FG_OUTPUT_HZ=90', 'developer TOTK_FG_REAL_CAP_HZ=30',
+                'developer TOTK_FG_ASYNC_RETIRE=off', 'developer TOTK_FG_ADAPTIVE_BACKPRESSURE=serial'])
 
     def test_language_and_locale(self):
         self.assertIn('TOTK_LOCALE=zh-Hant-TW', self.env('zh-Hant-TW'))

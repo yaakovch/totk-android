@@ -8637,7 +8637,7 @@ static int pres_backpressure(ASurfaceTransaction *tx, ASurfaceControl *surface, 
     int policy=vk_present_backpressure_policy(requested,getenv("TOTK_FRAMEGEN_BACKPRESSURE"),
         api,set_backpressure != NULL);
     if (policy == VK_PRESENT_BP_REQUEST) set_backpressure(tx,surface,true);
-    if (vk_fg_locked() || vk_fg_adaptive()) LOGV("[framegen-backpressure] generation=%llu api=%d symbol=%d mode=%s; setter-void request only",
+    if (vk_fg_locked() || vk_fg_adaptive()) FG_STATUS_LOG("[framegen-backpressure] generation=%llu api=%d symbol=%d mode=%s; setter-void request only",
         (unsigned long long)generation,api,set_backpressure != NULL,
         policy == VK_PRESENT_BP_REQUEST ? "requested" :
         policy == VK_PRESENT_BP_DIAGNOSTIC_OFF ? "diagnostic-off-async" : "unavailable-serial");
@@ -9376,7 +9376,7 @@ static void *presenter(void *arg) {
                         pres_transaction_drain(contexts,&flight,1);
                         if (!pres_retire_start()) { atomic_store(&g_ahb_off,1); use_async=0; }
                         if (!use_async) {
-                            LOGV("[framegen-async-retire] generation=%llu requested=on active=0 capacity=2 qualified=%d backpressure=%s budget-ns=2000000000 reason=worker-unavailable",
+                            FG_STATUS_LOG("[framegen-async-retire] generation=%llu requested=on active=0 capacity=2 qualified=%d backpressure=%s budget-ns=2000000000 reason=worker-unavailable",
                                 (unsigned long long)b->generation,qualified,
                                 common_request ? "requested" : "unavailable");
                             pres_retire_quarantine_surface(tx,&surface,&current); tx=NULL;
@@ -9387,7 +9387,7 @@ static void *presenter(void *arg) {
                     }
                     if (b->adaptive_epoch && (retire_logged_generation!=b->generation ||
                             retire_logged_active!=use_async || retire_logged_qualified!=qualified)) {
-                        LOGV("[framegen-async-retire] generation=%llu requested=%s active=%d capacity=2 qualified=%d backpressure=%s budget-ns=2000000000",
+                        FG_STATUS_LOG("[framegen-async-retire] generation=%llu requested=%s active=%d capacity=2 qualified=%d backpressure=%s budget-ns=2000000000",
                             (unsigned long long)b->generation,g_pres_async_retire ? "on" : "off",
                             use_async,qualified,common_request ? "requested" : "unavailable");
                         retire_logged_generation=b->generation;
@@ -10042,6 +10042,9 @@ static void present_window(const tex_t *t, double period, const int crop[4]) {
         e=getenv("TOTK_FRAMEGEN_JOB_TRACE"); g_fg_job_trace=e && !strcmp(e,"1");
 #ifdef __ANDROID__
         g_pres_async_retire=vk_present_retire_selected(getenv("TOTK_FG_ASYNC_RETIRE"));
+        fg_status_logcat("[framegen-retirement-config] asynchronous-selected=%d backpressure-requested=%d presenter-buffers=%d; activation still requires qualified adaptive QCOM and admitted API31 backpressure; GPU/compositor ownership and deadline guards retained",
+            g_pres_async_retire,vk_present_adaptive_backpressure_requested(vk_fg_adaptive(),
+                getenv("TOTK_FG_ADAPTIVE_BACKPRESSURE")),g_pres_active);
 #endif
         g_pres_floor_ns=vk_fg_locked() ? vk_present_floor_config(getenv("TOTK_PRESENT_FLOOR_NS")) : 0;
         g_pres_guard_ns=vk_fg_locked() ? vk_present_guard_config(getenv("TOTK_PRESENT_GUARD_NS")) : 0;

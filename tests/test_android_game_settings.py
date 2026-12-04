@@ -31,6 +31,7 @@ public final class GameSettingsProbe {
             case "immutable": {
                 write(dir, A);
                 check(!GameSettings.matches(dir, pid, A), "legacy process guessed active settings");
+                check(GameSettings.matchReason(dir, pid, A).equals("snapshot-missing"), "missing snapshot reason lost");
                 GameSettings.Pending pending = GameSettings.capture(dir, pid);
                 check(!snapshot.exists(), "capture published before native startup");
                 GameSettings.started(dir, pending);
@@ -40,6 +41,8 @@ public final class GameSettingsProbe {
                 GameSettings.started(dir, null);
                 check(GameSettings.matches(dir, pid, A) && !GameSettings.matches(dir, pid, B),
                         "later menu edit changed the active snapshot");
+                String reason = GameSettings.matchReason(dir, pid, B);
+                check(reason.startsWith("environment-mismatch ") && !reason.contains("TOTK_"), "diagnostic leaks environment contents");
                 break;
             }
             case "failed-start": {
@@ -59,10 +62,12 @@ public final class GameSettingsProbe {
             case "identity": {
                 write(dir, A); GameSettings.started(dir, GameSettings.capture(dir, pid));
                 check(!GameSettings.matches(dir, Integer.MAX_VALUE, A) && !GameSettings.matches(dir, 0, A), "stale PID accepted");
+                check(GameSettings.matchReason(dir, Integer.MAX_VALUE, A).startsWith("pid-mismatch recorded="), "PID reason lost");
                 String record = Files.readString(snapshot.toPath());
                 String[] lines = record.split("\\n", 4);
                 Files.writeString(snapshot.toPath(), lines[0] + "\n" + lines[1] + "\n0\n" + lines[3]);
                 check(!GameSettings.matches(dir, pid, A), "reused PID with another start identity accepted");
+                check(GameSettings.matchReason(dir, pid, A).equals("identity-mismatch"), "start identity reason lost");
                 Files.writeString(snapshot.toPath(), "legacy\n" + pid + "\n" + A);
                 check(!GameSettings.matches(dir, pid, A), "unrecognized snapshot accepted");
                 break;

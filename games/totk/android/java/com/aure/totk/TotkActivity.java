@@ -186,7 +186,10 @@ public final class TotkActivity extends NativeActivity {
         try { starting = GameSettings.capture(getFilesDir(), android.os.Process.myPid()); }
         catch (java.io.IOException | SecurityException failed) { Log.w("TotkSetup", "Could not capture game settings", failed); }
         super.onCreate(state);
-        try { GameSettings.started(getFilesDir(), starting); }
+        try {
+            GameSettings.started(getFilesDir(), starting);
+            if (starting != null) Log.w("TotkSetup", "game-settings snapshot published pid=" + android.os.Process.myPid());
+        }
         catch (java.io.IOException | SecurityException failed) { Log.w("TotkSetup", "Could not record game settings", failed); }
         // NativeActivity synchronously loads totk.env in ANativeActivity_onCreate.
         // Query only after super, before constructing a controller or display listener.

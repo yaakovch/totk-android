@@ -18,6 +18,8 @@ final class SettingsStore {
     private SettingsStore() { }
     static final String ENV = "settings.env";
     private static final String PREFS = "settings", SKIP_MENU = "skip_menu", INITIALIZED = "initialized";
+    private static String lastMatchDiagnostic = "";
+    private static int matchDiagnostics;
 
     static SharedPreferences prefs(Context context) { return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE); }
     static String soc() { return Build.SOC_MODEL; }
@@ -63,11 +65,18 @@ final class SettingsStore {
     static boolean matchesRunning(Context context, Settings settings) {
         ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
         java.util.List<ActivityManager.RunningAppProcessInfo> running = manager == null ? null : manager.getRunningAppProcesses();
+        int pid = 0;
         if (running != null) for (ActivityManager.RunningAppProcessInfo process : running)
-            if (context.getPackageName().equals(process.processName))
-                return GameSettings.matches(context.getFilesDir(), process.pid,
-                        settings.env(locale(), StorageLocation.envValue(context)));
-        return false;
+            if (context.getPackageName().equals(process.processName)) { pid = process.pid; break; }
+        String reason = GameSettings.matchReason(context.getFilesDir(), pid,
+                settings.env(locale(), StorageLocation.envValue(context)));
+        String diagnostic = "game-settings game-pid=" + pid + " reason=" + reason;
+        if (!diagnostic.equals(lastMatchDiagnostic) && matchDiagnostics < 12) {
+            lastMatchDiagnostic = diagnostic;
+            matchDiagnostics++;
+            Log.w("TotkSetup", diagnostic + " sample=" + matchDiagnostics + "/12 (no environment contents)");
+        }
+        return reason.equals("match");
     }
 
     /** The second panel relative to the main display, even when this menu was opened on the second one. */
