@@ -310,6 +310,160 @@ int main(void) {
         output = self.compile_run(stubs + function + probe)
         self.assertIn('production presenter completion receipt: one call, unchanged result passed', output)
 
+    def test_native_completion_preflight_preserves_owned_jobs_and_legacy_modes(self):
+        source = (GFX / 'vk_framegen.c').read_text()
+        start = source.index('vk_fg_completion_probe vk_fg_completion_preflight(')
+        function = source[start:source.index('int vk_fg_complete(', start)]
+        stubs = r'''
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+#include "framegen_budget_external.h"
+enum { FG_OUTPUTS=9 };
+typedef struct { _Atomic int busy,ended; unsigned source,previous; } test_output;
+static struct {
+    test_output output[FG_OUTPUTS]; uint64_t output_budget_frame[FG_OUTPUTS];
+    int budget_override; fg_budget_policy budget;
+} F;
+static struct { int budget_enabled; fg_budget_external budget;
+    fg_budget_external_group adaptive_cost[FG_BUDGET_FRAMES]; } FQ;
+static int fg_generation[FG_OUTPUTS],fg_stats_mu,locks,unlocks;
+static int adaptive=1,output_hz=120,enabled=1;
+static int vk_fg_adaptive(void) { return adaptive; }
+static unsigned runtime_fps_adaptive_output_hz(void) { return output_hz; }
+static int vk_fg_enabled(void) { return enabled; }
+static int vk_fg_generation_state(const int *state) { return *state; }
+static void pthread_mutex_lock(int *lock) { assert(!*lock); *lock=1; locks++; }
+static void pthread_mutex_unlock(int *lock) { assert(*lock); *lock=0; unlocks++; }
+'''
+        probe = r'''
+int main(void) {
+    /* Inactive/legacy/prepared/override callers retain ordinary completion.
+       No output state, mutex or actual-cost policy is consumed in these paths. */
+    adaptive=0;
+    assert(vk_fg_completion_preflight(100).state==VK_FG_COMPLETION_READY);
+    adaptive=1; output_hz=0;
+    assert(vk_fg_completion_preflight(100).state==VK_FG_COMPLETION_READY);
+    output_hz=120;
+    assert(vk_fg_completion_preflight(100).state==VK_FG_COMPLETION_REFUSED);
+    assert(vk_fg_completion_preflight(2).reason==VK_FG_COMPLETION_OUTPUT_STATE);
+    F.output[2]=(test_output){.busy=1,.ended=1,.source=1,.previous=0};
+    fg_generation[2]=4;
+    assert(vk_fg_completion_preflight(2).state==VK_FG_COMPLETION_READY);
+    fg_generation[2]=0; F.budget_override=1;
+    assert(vk_fg_completion_preflight(2).state==VK_FG_COMPLETION_READY);
+    F.budget_override=0;
+    assert(!locks && !unlocks);
+
+    FQ.budget_enabled=1; F.output_budget_frame[2]=3;
+    fg_budget_sample(&F.budget,1,8,1); fg_budget_seal(&F.budget,1,1);
+    fg_budget_sample(&F.budget,2,8,1); fg_budget_seal(&F.budget,2,2);
+    fg_budget_external_group *group=&FQ.adaptive_cost[3];
+    for(unsigned child=0;child<3;child++) fg_budget_external_group_begin(&FQ.budget,group,3);
+    fg_budget_external_sample(&F.budget,&FQ.budget,3,8,1);
+    fg_budget_synthetic(&F.budget,4,6);
+    fg_budget_external_sample(&F.budget,&FQ.budget,4,1,1);
+    fg_budget_external_group_end(&F.budget,&FQ.budget,group,3,1,1);
+    for(unsigned retry=0;retry<10;retry++) {
+        vk_fg_completion_probe r=vk_fg_completion_preflight(2);
+        assert(r.state==VK_FG_COMPLETION_PENDING && r.reason==VK_FG_COMPLETION_UNSEALED);
+        assert(r.frame==3 && !r.ticket && r.external_pending==2);
+        assert(F.output[2].busy==1 && F.output[2].ended==1 &&
+            F.output[2].source==1 && F.output[2].previous==0 && !fg_generation[2]);
+        assert(group->pending==2 && !group->sealed);
+    }
+    fg_budget_external_group_seal(&F.budget,&FQ.budget,group,3);
+    fg_budget_external_seal(&F.budget,&FQ.budget,3,6);
+    vk_fg_completion_probe r=vk_fg_completion_preflight(2);
+    assert(r.state==VK_FG_COMPLETION_PENDING && r.ticket==6);
+    fg_budget_external_sample(&F.budget,&FQ.budget,5,1,1);
+    fg_budget_external_sample(&F.budget,&FQ.budget,6,1,1);
+    fg_budget_external_group_end(&F.budget,&FQ.budget,group,3,1,1);
+    fg_budget_external_group_end(&F.budget,&FQ.budget,group,3,1,1);
+    r=vk_fg_completion_preflight(2);
+    assert(r.state==VK_FG_COMPLETION_READY && r.ticket==6);
+    assert(F.output[2].busy==1 && F.output[2].ended==1);
+    assert(fg_budget_completed(&F.budget,3).status==FG_BUDGET_ACCEPT);
+
+    F.output_budget_frame[2]=3+FG_BUDGET_FRAMES;
+    assert(vk_fg_completion_preflight(2).reason==VK_FG_COMPLETION_IDENTITY);
+    F.output_budget_frame[2]=3; enabled=0;
+    assert(vk_fg_completion_preflight(2).state==VK_FG_COMPLETION_REFUSED);
+    enabled=1; F.output[2].ended=0;
+    assert(vk_fg_completion_preflight(2).reason==VK_FG_COMPLETION_OUTPUT_STATE);
+    assert(F.output[2].busy==1 && locks==unlocks && !fg_stats_mu);
+    puts("production native completion preflight: owned pending jobs and legacy modes passed");
+}
+'''
+        output = self.compile_run(stubs + function + probe)
+        self.assertIn('production native completion preflight:', output)
+
+    def test_optional_qcom_harvest_never_waits_for_context_ownership(self):
+        source = (GFX / 'vk_framegen_qcom.c').read_text()
+        start = source.index('static int qcom_harvest_begin(')
+        function = source[start:source.index('static void qcom_harvest(', start)]
+        stubs = r'''
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+static struct { pthread_mutex_t mu; _Atomic int live,pending_jobs; int initialized; }
+    Q={.mu=PTHREAD_MUTEX_INITIALIZER};
+static _Atomic int context_calls;
+static int context_ok=1;
+static int current(void) {
+    /* Context work may begin only while the original ownership mutex is held. */
+    assert(pthread_mutex_trylock(&Q.mu)==EBUSY);
+    atomic_fetch_add(&context_calls,1); return context_ok;
+}
+'''
+        probe = r'''
+static pthread_mutex_t gate=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
+static int started,ordinary_result;
+static void *ordinary(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&gate); started=1; pthread_cond_signal(&changed); pthread_mutex_unlock(&gate);
+    ordinary_result=qcom_harvest_begin(0);
+    if(ordinary_result) pthread_mutex_unlock(&Q.mu);
+    return NULL;
+}
+int main(void) {
+    Q.live=1; Q.pending_jobs=3; Q.initialized=1;
+    pthread_mutex_lock(&Q.mu);
+    for(unsigned retry=0;retry<10;retry++) {
+        assert(!qcom_harvest_begin(1));
+        assert(!context_calls && Q.pending_jobs==3);
+    }
+    /* Ordinary completion still waits for the same context ownership instead
+       of silently skipping its existing harvest. */
+    pthread_t worker; assert(!pthread_create(&worker,NULL,ordinary,NULL));
+    pthread_mutex_lock(&gate);
+    while(!started) pthread_cond_wait(&changed,&gate);
+    assert(!context_calls); pthread_mutex_unlock(&gate);
+    pthread_mutex_unlock(&Q.mu);
+    assert(!pthread_join(worker,NULL) && ordinary_result && context_calls==1);
+
+    Q.live=0; assert(!qcom_harvest_begin(1) && context_calls==1);
+    Q.live=1; Q.pending_jobs=0; assert(!qcom_harvest_begin(1) && context_calls==1);
+    Q.pending_jobs=3; Q.initialized=0;
+    assert(!qcom_harvest_begin(1) && context_calls==1);
+    assert(!pthread_mutex_trylock(&Q.mu)); pthread_mutex_unlock(&Q.mu);
+    Q.initialized=1; context_ok=0;
+    assert(!qcom_harvest_begin(1) && context_calls==2);
+    assert(!pthread_mutex_trylock(&Q.mu)); pthread_mutex_unlock(&Q.mu);
+    context_ok=1;
+    assert(qcom_harvest_begin(1) && context_calls==3 && Q.pending_jobs==3);
+    assert(pthread_mutex_trylock(&Q.mu)==EBUSY);
+    pthread_mutex_unlock(&Q.mu);
+    puts("production QCOM optional harvest: busy context skipped, ordinary ownership preserved");
+}
+'''
+        output = self.compile_run(stubs + function + probe, ('-pthread',))
+        self.assertIn('production QCOM optional harvest:', output)
+
 
 if __name__ == '__main__':
     unittest.main()

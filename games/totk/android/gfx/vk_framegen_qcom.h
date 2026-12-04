@@ -38,8 +38,14 @@ void vk_fg_qcom_output_cancel(unsigned slot);
 void vk_fg_qcom_acquire(VkCommandBuffer cb,unsigned slot);
 void vk_fg_qcom_release(VkCommandBuffer cb, unsigned output_slot);
 void vk_fg_qcom_complete(unsigned output_slot);
-/* Nonblocking query harvest; context access serialized with the recording owner. */
+/* Nonblocking fence/query probes; waits for serialized context ownership. */
 void vk_fg_qcom_harvest(void);
+/* Optional presenter retry only: skips immediately if the context mutex is
+ * owned. Same nonblocking probes and cost/retirement checks when acquired.
+ * Driver call duration is not a host-time guarantee; arbitrate the immutable
+ * API deadline and ready real jobs before and after this call, outside the
+ * window/policy mutexes. Ordinary completion keeps harvest() unchanged. */
+void vk_fg_qcom_try_harvest(void);
 void vk_fg_qcom_stats(void);
 /* Bridge calls these with authenticated frame identities. Charge the greater
  * of GL elapsed and the conservative input-to-output native-fence span. */

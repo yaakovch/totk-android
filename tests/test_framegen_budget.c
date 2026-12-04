@@ -392,6 +392,130 @@ static void external_gpu(void) {
         "an overwritten external frame identity cannot alter a current cost");
 }
 
+static vk_fg_completion_probe completion_probe(const fg_budget_policy *p,
+        const fg_budget_external *e,const fg_budget_external_group *g,uint64_t frame) {
+    fg_budget_policy before=*p;
+    fg_budget_external external_before=*e;
+    fg_budget_external_group group_before=*g;
+    vk_fg_completion_probe r=fg_budget_external_completion_probe(p,e,g,frame);
+    CHECK(!memcmp(p,&before,sizeof before) && !memcmp(e,&external_before,sizeof external_before) &&
+        !memcmp(g,&group_before,sizeof group_before),
+        "readiness queries never finalize, reserve, change costs or consume pending children");
+    return r;
+}
+static void multi_output_completion(void) {
+    fg_budget_policy p={0}; fg_budget_external e={0}; fg_budget_external_group g={0};
+    warm(&p,8);
+    for (unsigned child=0;child<3;child++) fg_budget_external_group_begin(&e,&g,3);
+    fg_budget_external_sample(&p,&e,3,8,1);
+    fg_budget_synthetic(&p,4,6);
+    fg_budget_external_sample(&p,&e,4,1.2,1);
+    fg_budget_external_group_end(&p,&e,&g,3,1.1,1);
+    vk_fg_completion_probe r=completion_probe(&p,&e,&g,3);
+    CHECK(r.state==VK_FG_COMPLETION_PENDING && r.reason==VK_FG_COMPLETION_UNSEALED &&
+        r.frame==3 && !r.ticket && r.external_pending==2 &&
+        fg_budget_completed(&p,3).status==FG_BUDGET_MISSING,
+        "first child's own GPU/GL completion cannot consume an open three-child interval");
+    fg_budget_external_group_seal(&p,&e,&g,3);
+    fg_budget_external_seal(&p,&e,3,6);
+    r=completion_probe(&p,&e,&g,3);
+    CHECK(r.state==VK_FG_COMPLETION_PENDING && r.reason==VK_FG_COMPLETION_GPU_PENDING &&
+        r.ticket==6 && r.external_pending==2,
+        "sealed readiness names the full immutable interval ticket, not the first child's ticket");
+    fg_budget_external_sample(&p,&e,5,1.3,1);
+    fg_budget_external_group_end(&p,&e,&g,3,1.2,1);
+    CHECK(completion_probe(&p,&e,&g,3).state==VK_FG_COMPLETION_PENDING,
+        "second child cannot stand in for the unfinished third child");
+    fg_budget_external_sample(&p,&e,6,1.4,1);
+    r=completion_probe(&p,&e,&g,3);
+    CHECK(r.state==VK_FG_COMPLETION_PENDING && r.reason==VK_FG_COMPLETION_EXTERNAL_PENDING,
+        "all Vulkan tickets still do not replace a pending external cost");
+    fg_budget_external_group_end(&p,&e,&g,3,1.3,1);
+    for (unsigned child=0;child<3;child++) {
+        r=completion_probe(&p,&e,&g,3);
+        fg_budget_decision d=fg_budget_completed(&p,3);
+        CHECK(r.state==VK_FG_COMPLETION_READY && r.ticket==6 && !r.external_pending &&
+            d.status==FG_BUDGET_ACCEPT && near(d.total_ms,15.5),
+            "each retained child can complete against the same fully measured actual total");
+    }
+
+    /* Every interleaving of three ordered Vulkan publications and three GL
+     * harvests, with a seal at each possible point. Neither queue can supply
+     * the other's missing work, and retries never change the eventual total. */
+    for (unsigned order=0;order<64;order++) {
+        unsigned gpu_bits=0;
+        for (unsigned bit=0;bit<6;bit++) gpu_bits+=(order>>bit)&1;
+        if (gpu_bits!=3) continue;
+        for (unsigned seal=0;seal<=6;seal++) {
+            fg_budget_policy q={0}; fg_budget_external x={0}; fg_budget_external_group h={0};
+            warm(&q,8);
+            for (unsigned child=0;child<3;child++) fg_budget_external_group_begin(&x,&h,3);
+            fg_budget_external_sample(&q,&x,3,8,1);
+            fg_budget_synthetic(&q,4,6);
+            unsigned gpu=0,gl=0;
+            for (unsigned event=0;event<=6;event++) {
+                if (event==seal) {
+                    fg_budget_external_group_seal(&q,&x,&h,3);
+                    fg_budget_external_seal(&q,&x,3,6);
+                }
+                r=completion_probe(&q,&x,&h,3);
+                CHECK(r.state==((gpu==3 && gl==3 && event>=seal) ?
+                    VK_FG_COMPLETION_READY : VK_FG_COMPLETION_PENDING),
+                    "all GPU/GL/seal completion orders preserve pending until the entire actual interval exists");
+                if (event==6) break;
+                if ((order>>event)&1) fg_budget_external_sample(&q,&x,4+gpu++,1,1);
+                else { fg_budget_external_group_end(&q,&x,&h,3,2,1); gl++; }
+            }
+            CHECK(near(fg_budget_completed(&q,3).total_ms,17),
+                "three-child actual cost is independent of sample/harvest/seal order");
+        }
+    }
+
+    fg_budget_policy bad=p; fg_budget_external bad_e=e; fg_budget_external_group bad_g=g;
+    bad_g.pending=2; bad_g.valid=0; bad_e.cost[3].ms=NAN;
+    CHECK(completion_probe(&bad,&bad_e,&bad_g,3).state==VK_FG_COMPLETION_REFUSED,
+        "a known invalid GL timing is terminal while other children are still pending");
+    bad=p; bad_e=e; bad_g=g; bad.frames[3].status=FG_BUDGET_PENDING; bad.finalize=3;
+    bad.last_sample=5; bad.slots[4].measured=-1;
+    CHECK(completion_probe(&bad,&bad_e,&bad_g,3).state==VK_FG_COMPLETION_REFUSED,
+        "a known invalid Vulkan sample cannot be repaired by waiting for a later sibling");
+    bad.slots[4].measured=1; bad.slots[4].ticket+=FG_BUDGET_SLOTS;
+    CHECK(completion_probe(&bad,&bad_e,&bad_g,3).state==VK_FG_COMPLETION_REFUSED,
+        "an overwritten exact Vulkan ticket remains a terminal missing-cost refusal");
+    bad=p; bad.frames[3].incremental_ms=23;
+    r=completion_probe(&bad,&e,&g,3);
+    CHECK(r.state==VK_FG_COMPLETION_REFUSED && r.reason==VK_FG_COMPLETION_OVERLOAD,
+        "a fully measured 31ms interval retains the strict existing 30ms ceiling");
+    bad=p; bad.frames[3].frame+=FG_BUDGET_FRAMES; bad.last_frame=bad.frames[3].frame;
+    r=completion_probe(&bad,&e,&g,3);
+    CHECK(r.state==VK_FG_COMPLETION_REFUSED && r.reason==VK_FG_COMPLETION_IDENTITY && !r.ticket,
+        "old output identities never borrow an overwritten interval's covering ticket");
+    bad_e=e; bad_e.cost[3].frame++;
+    CHECK(completion_probe(&p,&bad_e,&g,3).reason==VK_FG_COMPLETION_IDENTITY,
+        "missing external cost identity is refused rather than interpreted as zero");
+    CHECK(completion_probe(&p,&e,&g,0).state==VK_FG_COMPLETION_REFUSED &&
+        completion_probe(&p,&e,&g,4).state==VK_FG_COMPLETION_REFUSED,
+        "zero or unrelated output frames are terminal identity refusals");
+
+    /* The existing finalizer is ordered. A current interval's own evidence
+     * cannot bypass an older still-pending interval to fabricate acceptance. */
+    fg_budget_policy ordered={0}; fg_budget_external oe={0};
+    fg_budget_external_group first={0},second={0}; warm(&ordered,8);
+    fg_budget_external_group_begin(&oe,&first,3);
+    external_interval(&ordered,&oe,3);
+    fg_budget_external_group_seal(&ordered,&oe,&first,3);
+    fg_budget_external_group_begin(&oe,&second,4);
+    external_interval(&ordered,&oe,4);
+    fg_budget_external_group_end(&ordered,&oe,&second,4,1,1);
+    fg_budget_external_group_seal(&ordered,&oe,&second,4);
+    r=completion_probe(&ordered,&oe,&second,4);
+    CHECK(r.state==VK_FG_COMPLETION_PENDING && r.reason==VK_FG_COMPLETION_FINALIZE_PENDING,
+        "ordered-finalization delay is distinct from invalid current evidence");
+    fg_budget_external_group_end(&ordered,&oe,&first,3,1,1);
+    CHECK(completion_probe(&ordered,&oe,&second,4).state==VK_FG_COMPLETION_READY,
+        "original ordered finalization permits completion once the older evidence retires");
+}
+
 static void qcom_deadlines(void) {
     for (unsigned kind=0;kind<FG_QCOM_FAILURE_KINDS;kind++) {
         fg_qcom_policy p={0};
@@ -793,7 +917,7 @@ static void adaptive_budget_stale(void) {
 
 int main(void) {
     accounting(); headroom(); bootstrap(); percentiles(); stale_incremental(); feedback(); locked_feedback(); unavailable();
-    external_gpu(); qcom_deadlines(); qcom_adaptive_timing(); qcom_phases(); qcom_initialization();
+    external_gpu(); multi_output_completion(); qcom_deadlines(); qcom_adaptive_timing(); qcom_phases(); qcom_initialization();
     qcom_permanent_refusal(); qcom_inflight_jobs();
     lsfg_recovery(); lsfg_admission(); adaptive_budget_stale();
     printf("framegen GPU budget goldens: %u checks\n",checks);

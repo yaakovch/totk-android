@@ -773,13 +773,19 @@ void vk_fg_qcom_complete(unsigned output_slot) {
     fg_qcom_job_vk_complete(&Q.output[output_slot].job);
     pthread_mutex_unlock(&Q.mu);
 }
-void vk_fg_qcom_harvest(void) {
+static int qcom_harvest_begin(int optional) {
     if (!atomic_load_explicit(&Q.live,memory_order_acquire) ||
-        !atomic_load_explicit(&Q.pending_jobs,memory_order_acquire)) return;
+        !atomic_load_explicit(&Q.pending_jobs,memory_order_acquire)) return 0;
+    if (optional) {
+        if (pthread_mutex_trylock(&Q.mu)) return 0;
+    } else pthread_mutex_lock(&Q.mu);
+    if (!Q.initialized || !current()) { pthread_mutex_unlock(&Q.mu); return 0; }
+    return 1;
+}
+static void qcom_harvest(int optional) {
+    if (!qcom_harvest_begin(optional)) return;
     uint64_t frame[VK_PRESENT_SLOT_CAPACITY]; double ms[VK_PRESENT_SLOT_CAPACITY];
     int valid[VK_PRESENT_SLOT_CAPACITY]; unsigned count=0;
-    pthread_mutex_lock(&Q.mu);
-    if (!Q.initialized || !current()) { pthread_mutex_unlock(&Q.mu); return; }
     GLint disjoint=0; Q.a.glGetIntegerv(GL_GPU_DISJOINT_EXT,&disjoint);
     for (unsigned i=0;i<VK_PRESENT_SLOT_CAPACITY;i++) {
         qcom_output *s=&Q.output[i]; if (!s->job.pending || s->job.quarantined) continue;
@@ -866,6 +872,8 @@ void vk_fg_qcom_harvest(void) {
         atomic_fetch_sub_explicit(&Q.pending_costs,1,memory_order_release);
     }
 }
+void vk_fg_qcom_harvest(void) { qcom_harvest(0); }
+void vk_fg_qcom_try_harvest(void) { qcom_harvest(1); }
 void vk_fg_qcom_stats(void) {
     if (!vk_fg_qcom_requested() || (!Q.diag && !fg_status_selected())) return;
     if (atomic_load(&Q.worker_started) && !atomic_load_explicit(&Q.warmed,memory_order_acquire) && !atomic_load(&refused)) {
@@ -940,5 +948,6 @@ int vk_fg_qcom_output_dispatch(unsigned previous,unsigned index,unsigned slot,ui
 void vk_fg_qcom_release(VkCommandBuffer cb,unsigned output_slot) { (void)cb; (void)output_slot; }
 void vk_fg_qcom_complete(unsigned output_slot) { (void)output_slot; }
 void vk_fg_qcom_harvest(void) {}
+void vk_fg_qcom_try_harvest(void) {}
 void vk_fg_qcom_stats(void) {}
 #endif

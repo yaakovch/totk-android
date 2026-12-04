@@ -1,6 +1,7 @@
 #ifndef TOTK_FRAMEGEN_BUDGET_EXTERNAL_H
 #define TOTK_FRAMEGEN_BUDGET_EXTERNAL_H
 #include "framegen_budget.h"
+#include "framegen_completion.h"
 
 /* Only an admitted external engine uses this sidecar. Keep the ordinary
  * policy's layout and finalize/sample/seal implementation unchanged. */
@@ -83,5 +84,65 @@ static inline void fg_budget_external_group_seal(fg_budget_policy *p,
     if (g->frame!=frame) return;
     g->sealed=1;
     fg_budget_external_group_finish(p,e,g);
+}
+
+/* A child can finish before its siblings or the real interval's seal. The
+ * ordinary completion check intentionally calls all of these cases MISSING;
+ * this read-only distinction lets the presenter wait without consuming that
+ * child's one completion or inventing zero cost for unfinished work.
+ * Caller holds the policy mutex. At most FG_BUDGET_SLOTS exact samples are
+ * inspected. No finalization, driver call, resource release or policy write. */
+static inline vk_fg_completion_probe fg_budget_external_completion_probe(
+        const fg_budget_policy *p,const fg_budget_external *e,
+        const fg_budget_external_group *g,uint64_t frame) {
+    vk_fg_completion_probe r={.state=VK_FG_COMPLETION_REFUSED,
+        .reason=VK_FG_COMPLETION_IDENTITY,.frame=frame};
+    const fg_budget_frame *f=&p->frames[frame%FG_BUDGET_FRAMES];
+    const fg_budget_external_cost *c=&e->cost[frame%FG_BUDGET_FRAMES];
+    if (!frame || g->frame!=frame || c->frame!=frame) return r;
+    r.external_pending=g->pending;
+    if (f->frame==frame) r.ticket=f->last;
+    r.reason=VK_FG_COMPLETION_INVALID;
+    if (!g->valid || !isfinite(g->ms) || g->ms<0 ||
+        (!isnan(c->ms) && (!isfinite(c->ms) || c->ms<0))) return r;
+
+    if (f->frame!=frame) {
+        /* Only the exact next interval can still be open. An overwritten or
+         * skipped identity must not turn into a retry of somebody else's cost. */
+        if (p->last_frame==UINT64_MAX || frame!=p->last_frame+1) {
+            r.reason=VK_FG_COMPLETION_IDENTITY; return r;
+        }
+        if (!p->boundary || p->invalid_interval) return r;
+        r.state=VK_FG_COMPLETION_PENDING; r.reason=VK_FG_COMPLETION_UNSEALED;
+        return r;
+    }
+    if (frame>p->last_frame || !f->first || f->last<f->first ||
+        f->last-f->first>=FG_BUDGET_SLOTS || f->status==FG_BUDGET_UNAVAILABLE)
+        return r;
+    if (!g->sealed || (!g->pending && isnan(c->ms)) ||
+        (g->pending && !isnan(c->ms))) return r;
+
+    if (f->status==FG_BUDGET_VALID) {
+        if (g->pending) return r;
+        fg_budget_decision d=fg_budget_completed(p,frame);
+        if (d.status==FG_BUDGET_ACCEPT) {
+            r.state=VK_FG_COMPLETION_READY; r.reason=VK_FG_COMPLETION_NONE;
+        } else if (d.status==FG_BUDGET_OVERLOAD) r.reason=VK_FG_COMPLETION_OVERLOAD;
+        return r;
+    }
+    if (f->status!=FG_BUDGET_PENDING || !p->finalize || p->finalize>frame)
+        return r;
+    /* Already published invalid or lost samples are terminal, even when a
+     * later sibling is still running. Queue-order samples cannot repair them. */
+    for (uint64_t ticket=f->first;ticket<=p->last_sample;ticket++) {
+        const fg_budget_slot *s=&p->slots[ticket%FG_BUDGET_SLOTS];
+        if (s->ticket!=ticket || s->measured!=1 || !isfinite(s->ms) || s->ms<0)
+            return r;
+        if (ticket==f->last) break;
+    }
+    r.state=VK_FG_COMPLETION_PENDING;
+    r.reason=f->last>p->last_sample ? VK_FG_COMPLETION_GPU_PENDING :
+        g->pending ? VK_FG_COMPLETION_EXTERNAL_PENDING : VK_FG_COMPLETION_FINALIZE_PENDING;
+    return r;
 }
 #endif

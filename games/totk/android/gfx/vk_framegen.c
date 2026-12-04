@@ -3698,6 +3698,27 @@ void vk_fg_diag_dump(unsigned slot) {
         (unsigned long long)frame,written,dir);
     fg_buffer_free(&readback,1);
 }
+vk_fg_completion_probe vk_fg_completion_preflight(unsigned slot) {
+    vk_fg_completion_probe r={.state=VK_FG_COMPLETION_READY};
+    if (!vk_fg_adaptive() || !runtime_fps_adaptive_output_hz()) return r;
+    if (slot>=FG_OUTPUTS || atomic_load_explicit(&F.output[slot].busy,memory_order_acquire)!=1)
+        return (vk_fg_completion_probe){.state=VK_FG_COMPLETION_REFUSED,
+            .reason=VK_FG_COMPLETION_OUTPUT_STATE};
+    /* Prepared templates retain their own predictive/actual-audit contract;
+     * this query repairs only the legacy multi-child full-interval wait. */
+    if (vk_fg_generation_state(&fg_generation[slot]) || F.budget_override) return r;
+    if (!vk_fg_enabled() || !atomic_load_explicit(&F.output[slot].ended,memory_order_acquire))
+        return (vk_fg_completion_probe){.state=VK_FG_COMPLETION_REFUSED,
+            .reason=VK_FG_COMPLETION_OUTPUT_STATE};
+    pthread_mutex_lock(&fg_stats_mu);
+    uint64_t frame=F.output_budget_frame[slot];
+    r=FQ.budget_enabled ? fg_budget_external_completion_probe(&F.budget,&FQ.budget,
+        &FQ.adaptive_cost[frame%FG_BUDGET_FRAMES],frame) :
+        (vk_fg_completion_probe){.state=VK_FG_COMPLETION_REFUSED,
+            .reason=VK_FG_COMPLETION_INVALID,.frame=frame};
+    pthread_mutex_unlock(&fg_stats_mu);
+    return r;
+}
 int vk_fg_complete(unsigned slot) {
     if (slot >= FG_OUTPUTS) return 0;
     fg_output *o=&F.output[slot];

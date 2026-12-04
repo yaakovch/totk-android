@@ -2,6 +2,7 @@
 #pragma once
 #include "vk_int.h"
 #include "vk_record.h"
+#include "framegen_completion.h"
 
 /* Encoded RGB byte identity is shared by mutable UNORM/SRGB views. Sampling
    retained real pixels always uses this raw view, never an SRGB decode. */
@@ -224,6 +225,15 @@ void vk_fg_real_feedback(uint64_t frame, uint64_t desired_ns,
 /* After the generated output fence, including outputs dropped by the presenter.
    Zero rejects this output (budget, authority fraction or unavailable census). */
 int vk_fg_complete(unsigned output_slot);
+/* Presenter owns this produced job and has retired its own/source fences.
+ * New output-target profiles only: distinguish unfinished full-interval actual
+ * GPU/GL cost from terminal refusal before consuming complete(). No driver
+ * work, wait, finalization or resource release. READY is not acceptance; call
+ * complete() normally. PENDING must not cache a false completion. Caller may
+ * harvest GL outside its locks and retry only before the immutable API deadline;
+ * deadline/window/epoch cancellation uses ordinary retired-output cleanup.
+ * Other modes, prepared templates and explicit budget overrides are unchanged. */
+vk_fg_completion_probe vk_fg_completion_preflight(unsigned output_slot);
 /* Invalidates camera history/current eligibility; recorded sources still retire normally. */
 void vk_fg_skip(void);
 /* Recorder-owned scene boundary: discard temporal history, not this frame's

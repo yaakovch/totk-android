@@ -244,7 +244,7 @@ $(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vk
 $(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest): $(TOTK)/runtime/fps_adaptive_runtime.h
 $(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkpcachetest poolfintest vkreplaypintest): $(TOTK)/android/gfx/framegen_adaptive_present.h $(TOTK)/android/gfx/framegen_adaptive_defaults.h $(TOTK)/android/gfx/framegen_output.h
 $(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkpcachetest poolfintest vkreplaypintest): $(TOTK)/android/gfx/vk_post_spv.h $(TOTK)/android/gfx/vk_post_lut.h $(TOTK)/android/gfx/vk_framegen_spv.h $(TOTK)/android/gfx/vk_clear_mask_spv.h
-$(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkpcachetest poolfintest vkreplaypintest): $(TOTK)/android/gfx/vk_framegen_qcom.h $(TOTK)/android/gfx/vk_framegen_qcom_spv.h $(TOTK)/android/gfx/framegen_budget_external.h $(TOTK)/android/gfx/framegen_qcom_policy.h
+$(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkpcachetest poolfintest vkreplaypintest): $(TOTK)/android/gfx/vk_framegen_qcom.h $(TOTK)/android/gfx/vk_framegen_qcom_spv.h $(TOTK)/android/gfx/framegen_budget_external.h $(TOTK)/android/gfx/framegen_completion.h $(TOTK)/android/gfx/framegen_qcom_policy.h
 $(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkpcachetest poolfintest vkreplaypintest): $(TOTK)/android/gfx/vk_framegen_lsfg.h $(TOTK)/android/gfx/framegen_budget_lsfg.h
 $(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkpcachetest poolfintest vkreplaypintest): $(TOTK)/android/gfx/framegen_drs.h $(TOTK)/runtime/drs_framegen.h
 $(addprefix $(OUT)/,vktest vkdrawtest vkrecspantest vkpipetest vkdrawtest-app vkoverlaytest vkposttest vkframegentest vknativeuitest vkxlatetest vkpcachetest poolfintest vkreplaypintest): $(TOTK)/android/gfx/vk_pcache.h $(TOTK)/android/gfx/vk_pcache_store.h $(TOTK)/android/gfx/vk_pcache_identity.h
@@ -505,12 +505,12 @@ $(OUT)/framegenmathtest: $(TOTK)/../../tests/test_framegen_math.c $(TOTK)/androi
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $< -lm
 	@echo "built $@"
 framegenbudgettest: $(OUT)/framegenbudgettest
-$(OUT)/framegenbudgettest: $(TOTK)/../../tests/test_framegen_budget.c $(TOTK)/android/gfx/framegen_budget.h $(TOTK)/android/gfx/framegen_budget_external.h $(TOTK)/android/gfx/framegen_budget_lsfg.h $(TOTK)/android/gfx/framegen_qcom_policy.h
+$(OUT)/framegenbudgettest: $(TOTK)/../../tests/test_framegen_budget.c $(TOTK)/android/gfx/framegen_budget.h $(TOTK)/android/gfx/framegen_budget_external.h $(TOTK)/android/gfx/framegen_completion.h $(TOTK)/android/gfx/framegen_budget_lsfg.h $(TOTK)/android/gfx/framegen_qcom_policy.h
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $< -lm
 	@echo "built $@"
 framegenadaptivetest: $(OUT)/framegenadaptivetest
-$(OUT)/framegenadaptivetest: $(TOTK)/android/gfx/test_framegen_adaptive.c $(TOTK)/android/gfx/framegen_adaptive.h $(TOTK)/android/gfx/framegen_adaptive_plan.h $(TOTK)/android/gfx/framegen_adaptive_pace.h $(TOTK)/android/gfx/framegen_budget.h $(TOTK)/android/gfx/framegen_budget_external.h
+$(OUT)/framegenadaptivetest: $(TOTK)/android/gfx/test_framegen_adaptive.c $(TOTK)/android/gfx/framegen_adaptive.h $(TOTK)/android/gfx/framegen_adaptive_plan.h $(TOTK)/android/gfx/framegen_adaptive_pace.h $(TOTK)/android/gfx/framegen_budget.h $(TOTK)/android/gfx/framegen_budget_external.h $(TOTK)/android/gfx/framegen_completion.h
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $< -lm
 	@echo "built $@"
