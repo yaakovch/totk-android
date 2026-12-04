@@ -190,21 +190,26 @@ enum { VK_SUCCESS=0,VK_NOT_READY=1,VK_QUERY_RESULT_64_BIT=1,
     VK_QUERY_RESULT_WITH_AVAILABILITY_BIT=2,FG_SOURCES=4,FG_OUTPUTS=9 };
 typedef struct {
     uint64_t captured_real_frame,capture_epoch,capture_ticket_predicted;
+    uint64_t replay_begin_ticket_predicted,replay_end_ticket_predicted;
+    uint64_t replay_begin_epoch,replay_end_epoch;
+    uintptr_t replay_begin_cb,replay_end_cb;
+    unsigned replay_begin_routed,replay_end_routed;
     int timed,prepared,transferred,ui_ready,replay_depth,real_ready,native_scene_ready;
     _Atomic int referenced;
 } fg_source;
-static struct { int queries; fg_source source[FG_SOURCES]; } F;
+static struct { int queries; fg_source source[FG_SOURCES]; uint64_t output_budget_frame[FG_OUTPUTS]; } F;
 static struct { int dev; unsigned timestamp_bits;
     struct { struct { double timestampPeriod; } limits; } props; } V;
 static _Atomic int fg_suspended;
 static int selected=1,fail_replay,original_reads,observation_reads;
-static int refusal_logs,availability_logs,source_logs;
+static int refusal_logs,availability_logs,source_logs,receipt_logs;
 static void test_log(const char *format,...) {
     char line[1024]; va_list args; va_start(args,format);
     vsnprintf(line,sizeof line,format,args); va_end(args);
     refusal_logs+=strstr(line,"[framegen-timestamp-refusal]")!=NULL;
     availability_logs+=strstr(line,"begin_available=1 end_available=1")!=NULL;
     source_logs+=strstr(line,"consumer=output source=1 output=3 capture_frame=744")!=NULL;
+    receipt_logs+=strstr(line,"source=1 output_frame=744 begin_epoch=8 end_epoch=8 begin_ticket_predicted=8123 end_ticket_predicted=8123 same_logical_cb=1 begin_routed=1 end_routed=1")!=NULL;
 }
 #define FG_STATUS_LOG(...) test_log(__VA_ARGS__)
 static int fg_status_selected(void) { return selected; }
@@ -234,14 +239,18 @@ static VkResult vkGetQueryPoolResults(int device,int pool,unsigned query,unsigne
 int main(void) {
     V.timestamp_bits=64; V.props.limits.timestampPeriod=1;
     F.source[1]=(fg_source){.captured_real_frame=744,.capture_epoch=8,
-        .capture_ticket_predicted=8123,.timed=1,.ui_ready=3,.referenced=3};
+        .capture_ticket_predicted=8123,.timed=1,.ui_ready=3,.referenced=3,
+        .replay_begin_epoch=8,.replay_end_epoch=8,.replay_begin_ticket_predicted=8123,
+        .replay_end_ticket_predicted=8123,.replay_begin_cb=55,.replay_end_cb=55,
+        .replay_begin_routed=1,.replay_end_routed=1};
+    F.output_budget_frame[3]=744;
     double ms=0;
     assert(fg_source_timestamp(1,&ms,"output",3));
     assert(fabs(ms-.052)<1e-9 && original_reads==2 && !observation_reads && !fg_suspended);
     fail_replay=1; original_reads=0;
     assert(!fg_source_timestamp(1,&ms,"output",3));
     assert(original_reads==2 && observation_reads==1 && fg_suspended);
-    assert(refusal_logs==1 && availability_logs==1 && source_logs==1);
+    assert(refusal_logs==1 && availability_logs==1 && source_logs==1 && receipt_logs==1);
     /* Nonselected modes do not execute the diagnostic query. */
     selected=0; fg_suspended=0; original_reads=0;
     assert(!fg_timestamp(36,&ms));
@@ -251,6 +260,55 @@ int main(void) {
 '''
         output = self.compile_run(stubs + timestamp + source_timestamp + probe)
         self.assertIn('failure-only timestamp observation preserves refusal passed', output)
+
+    def test_present_completion_receipt_is_single_call_and_passive(self):
+        source = (GFX / 'vk_draw.c').read_text()
+        start = source.index('static int pres_fg_complete(')
+        function = source[start:source.index('/* Every recorded child', start)]
+        stubs = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+enum { NPRES=9 };
+typedef struct {
+    uint64_t frame,source_fence,fence,adaptive_epoch;
+    int generated;
+} pres_buf;
+static pres_buf g_pres[NPRES];
+static int enabled,selected,suspend_on_complete,result,calls,logs,ready_reads;
+static int vk_fg_enabled(void) { return enabled; }
+static int fg_status_selected(void) { return selected; }
+static int vk_fg_complete(unsigned slot) {
+    assert(slot==3); calls++; if(suspend_on_complete) enabled=0; return result;
+}
+static uint64_t vk_present_ready_ns(uint64_t ticket) { ready_reads++;return ticket*100; }
+static void test_log(const char *format,...) {
+    char line[1024]; va_list args; va_start(args,format);
+    vsnprintf(line,sizeof line,format,args); va_end(args); logs++;
+    assert(strstr(line,"frame=560 output=3 source-ticket=3095 output-ticket=3097"));
+    assert(strstr(line,"source-ready-ns=309500 output-ready-ns=309700 generated=1 adaptive-epoch=183"));
+}
+#define FG_STATUS_LOG(...) test_log(__VA_ARGS__)
+'''
+        probe = r'''
+int main(void) {
+    g_pres[3]=(pres_buf){.frame=560,.source_fence=3095,.fence=3097,
+        .adaptive_epoch=183,.generated=1};
+    for(int before=0;before<2;before++) for(int scoped=0;scoped<2;scoped++)
+        for(int suspend=0;suspend<2;suspend++) for(int accepted=0;accepted<2;accepted++) {
+            enabled=before;selected=scoped;suspend_on_complete=suspend;result=accepted;
+            calls=logs=ready_reads=0;
+            assert(pres_fg_complete(3)==accepted && calls==1);
+            int expected=before && scoped && suspend;
+            assert(logs==expected && ready_reads==2*expected);
+        }
+    puts("production presenter completion receipt: one call, unchanged result passed");
+}
+'''
+        output = self.compile_run(stubs + function + probe)
+        self.assertIn('production presenter completion receipt: one call, unchanged result passed', output)
 
 
 if __name__ == '__main__':

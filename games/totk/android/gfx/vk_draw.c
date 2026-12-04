@@ -7685,6 +7685,22 @@ static void pres_job_trace(const pres_buf *b,const char *outcome) {
         (unsigned long long)b->own_ready_ns,(unsigned long long)b->desired_ns,
         (unsigned long long)decision_ns,outcome);
 }
+/* Failure-only receipt from the present job whose fences the worker waited.
+ * These immutable tickets distinguish a backend timing error from waiting on
+ * an unrelated or stale job. This observation never changes completion. */
+static int pres_fg_complete(unsigned slot) {
+    int enabled=vk_fg_enabled();
+    int accepted=vk_fg_complete(slot);
+    if (enabled && !vk_fg_enabled() && fg_status_selected() && slot<NPRES) {
+        const pres_buf *b=&g_pres[slot];
+        FG_STATUS_LOG("[framegen-completion-failure] frame=%llu output=%u source-ticket=%llu output-ticket=%llu source-ready-ns=%llu output-ready-ns=%llu generated=%d adaptive-epoch=%llu; observed after existing covering fence waits, original completion result retained",
+            (unsigned long long)b->frame,slot,(unsigned long long)b->source_fence,
+            (unsigned long long)b->fence,(unsigned long long)vk_present_ready_ns(b->source_fence),
+            (unsigned long long)vk_present_ready_ns(b->fence),b->generated,
+            (unsigned long long)b->adaptive_epoch);
+    }
+    return accepted;
+}
 /* Every recorded child has exactly one terminal outcome. GPU completion
  * refusal (budget/authority) is distinct from missing the child's vsync. */
 static void pres_child_expire(pres_buf *b, framegen_child_reason reason) {
@@ -7717,7 +7733,7 @@ static void pres_child_expire(pres_buf *b, framegen_child_reason reason) {
     pres_job_trace(b,reason==FRAMEGEN_CHILD_DEADLINE ? "deadline" :
         reason==FRAMEGEN_CHILD_COMPLETION ? "completion-refused" : "expired");
     if (b->generated) {
-        (void)vk_fg_complete((unsigned)(b-g_pres)); /* idempotent; own/source fences already retired */
+        (void)pres_fg_complete((unsigned)(b-g_pres)); /* idempotent; own/source fences already retired */
         g_fg_expired++; g_fg_expiry[reason]++; g_fg_pending--;
         if (reason == FRAMEGEN_CHILD_SOURCE_MISSING || reason == FRAMEGEN_CHILD_SOURCE_LATE ||
             (b->interpolated && reason == FRAMEGEN_CHILD_DEADLINE)) {
@@ -9304,7 +9320,7 @@ static void *presenter(void *arg) {
             pres_adaptive_expire(b,adaptive_decision); continue;
         }
         if (b->generated) {
-            vk_present_job_completion generated_completion=vk_present_job_complete(&b->job,(unsigned)i,vk_fg_complete);
+            vk_present_job_completion generated_completion=vk_present_job_complete(&b->job,(unsigned)i,pres_fg_complete);
             int output_ok=generated_completion.accepted;
             if (generated_completion.first && output_ok) g_fg_accepted++;
             uint64_t source_ready = vk_present_ready_ns(b->source_fence);

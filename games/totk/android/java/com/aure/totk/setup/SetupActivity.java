@@ -1217,12 +1217,12 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         return chip;
     }
     private void prompts(Widgets.Prompt... list) {
-        LinearLayout row = Widgets.row(this);
+        Widgets.PromptBar row = new Widgets.PromptBar(this);
         for (Widgets.Prompt prompt : list) {
             if (prompt == null) continue;
-            row.addView(prompt, Widgets.margins(Widgets.size(-2, -2), row.getChildCount() == 0 ? 0 : 40, 0, 0, 0));
+            row.add(prompt);
         }
-        board.put(row, 1850, 1026, Widgets.Board.WRAP, Widgets.Board.WRAP, Widgets.Board.END, Widgets.Board.END);
+        board.put(row, 70, 1026, 1780, Widgets.Board.WRAP, Widgets.Board.START, Widgets.Board.END);
     }
     private Widgets.Prompt prompt(String key, String label, View.OnClickListener click) { return new Widgets.Prompt(this, key, label, click); }
     private Widgets.Prompt backPrompt() { return prompt("B", Strings.P_BACK, v -> back()); }
@@ -1617,7 +1617,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
                 fact(Strings.GPU_COST, new Widgets.Meter(this).set(cost(key, value)));
             switch (key) {
                 case "frame_output":
-                    fact("Game frame rate", Strings.gameFrameRate(settings));
+                    fact("Game frame cap", Strings.gameFrameRate(settings));
                     fact("Generated frames", !settings.frameGenerationEnabled() ? "Off"
                             : settings.adaptiveFrameGeneration() ? "Variable · fills toward target"
                             : "up to " + (settings.generatedOutputHz() - 30) + " fps");

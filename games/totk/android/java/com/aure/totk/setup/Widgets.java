@@ -387,6 +387,46 @@ final class Widgets {
         }
     }
 
+    /** Bounded footer. Measure prompts independently so a growing live action cannot inherit the remaining
+     * width from an older horizontal-row measurement. The final action stays at the right inset; preceding
+     * hints wrap above it if needed, keeping complete labels and touch bounds inside the menu. */
+    static final class PromptBar extends ViewGroup {
+        PromptBar(Context context) { super(context); }
+        void add(Prompt prompt) { addView(prompt, new ViewGroup.LayoutParams(-2, -2)); }
+        @Override protected void onMeasure(int ws, int hs) {
+            int width = MeasureSpec.getSize(ws), used = 0, rowHeight = 0, height = 0;
+            int gap = Theme.u(40), rowGap = Theme.u(12);
+            for (int i = getChildCount() - 1; i >= 0; i--) {
+                View child = getChildAt(i);
+                if (child.getVisibility() == GONE) continue;
+                child.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.AT_MOST),
+                        MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+                int w = child.getMeasuredWidth(), h = child.getMeasuredHeight();
+                if (used != 0 && used + gap + w > width) {
+                    height += rowHeight + rowGap; used = rowHeight = 0;
+                }
+                used += (used == 0 ? 0 : gap) + w;
+                rowHeight = Math.max(rowHeight, h);
+            }
+            setMeasuredDimension(width, resolveSize(height + rowHeight, hs));
+        }
+        @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            int width = r - l, right = width, bottom = b - t, rowHeight = 0;
+            int gap = Theme.u(40), rowGap = Theme.u(12);
+            for (int i = getChildCount() - 1; i >= 0; i--) {
+                View child = getChildAt(i);
+                if (child.getVisibility() == GONE) continue;
+                int w = child.getMeasuredWidth(), h = child.getMeasuredHeight();
+                if (right != width && right - gap - w < 0) {
+                    bottom -= rowHeight + rowGap; right = width; rowHeight = 0;
+                }
+                if (right != width) right -= gap;
+                child.layout(right - w, bottom - h, right, bottom);
+                right -= w; rowHeight = Math.max(rowHeight, h);
+            }
+        }
+    }
+
     /** One bottom prompt: key cap + label; tappable, so touch reaches the same action. */
     static final class Prompt extends LinearLayout {
         final Key key;

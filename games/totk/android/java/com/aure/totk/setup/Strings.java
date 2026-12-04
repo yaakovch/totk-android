@@ -305,7 +305,7 @@ final class Strings {
     static String frameOutputHint(Settings settings) {
         if (!settings.frameGenerationEnabled()) return "Real game frames · generation off";
         if (settings.adaptiveFrameGeneration()) return "Game " + gameFrameRate(settings) + " + generated frames";
-        return "30 real + up to " + (settings.generatedOutputHz() - 30) + " generated fps";
+        return "Up to 30 real + up to " + (settings.generatedOutputHz() - 30) + " generated fps";
     }
     static String frameOutputText(Settings settings) {
         if (settings.frameGenerationEnabled()) return frameGenerationText(settings);

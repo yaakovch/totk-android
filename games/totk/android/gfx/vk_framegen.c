@@ -157,6 +157,11 @@ typedef struct {
     uint64_t captured_real_frame;
     uint64_t capture_epoch,capture_ticket_predicted;
     VkCommandBuffer capture_cb;
+    /* Scoped recording receipts only, never fence or admission authority. */
+    uint64_t replay_begin_ticket_predicted,replay_end_ticket_predicted;
+    uint64_t replay_begin_epoch,replay_end_epoch;
+    VkCommandBuffer replay_begin_cb,replay_end_cb;
+    unsigned replay_begin_routed,replay_end_routed;
     float captured_viewport[4];
     int captured_scissor[4];
     int captured_geometry_valid;
@@ -1634,6 +1639,11 @@ unavailable:;
             (unsigned long long)s->capture_epoch,(unsigned long long)s->capture_ticket_predicted,
             s->timed,s->prepared,s->ui_ready,s->transferred,s->replay_depth,s->real_ready,
             s->native_scene_ready,atomic_load_explicit(&s->referenced,memory_order_acquire));
+        FG_STATUS_LOG("[framegen-replay-recording-receipt] source=%u output_frame=%llu begin_epoch=%llu end_epoch=%llu begin_ticket_predicted=%llu end_ticket_predicted=%llu same_logical_cb=%d begin_routed=%u end_routed=%u; CPU recording receipt only, routed commands may be deferred; no GPU completion claim",
+            index,(unsigned long long)(output<FG_OUTPUTS ? F.output_budget_frame[output] : 0),
+            (unsigned long long)s->replay_begin_epoch,(unsigned long long)s->replay_end_epoch,
+            (unsigned long long)s->replay_begin_ticket_predicted,(unsigned long long)s->replay_end_ticket_predicted,
+            s->replay_begin_cb==s->replay_end_cb,s->replay_begin_routed,s->replay_end_routed);
     }
     return 0;
 }
@@ -2520,6 +2530,10 @@ int vk_fg_capture(VkCommandBuffer cb, vk_tex *scene, unsigned sl, unsigned sa,
         s->capture_cb=cb;
         s->capture_ticket_predicted=mtl_last_fence()+1;
         s->captured_real_frame=F.budget_frame+1;
+        s->replay_begin_ticket_predicted=s->replay_end_ticket_predicted=0;
+        s->replay_begin_epoch=s->replay_end_epoch=0;
+        s->replay_begin_cb=s->replay_end_cb=VK_NULL_HANDLE;
+        s->replay_begin_routed=s->replay_end_routed=0;
         s->captured_geometry_valid=0;
         memset(s->captured_viewport,0,sizeof s->captured_viewport);
         memset(s->captured_scissor,0,sizeof s->captured_scissor);
@@ -2928,6 +2942,12 @@ int vk_fg_replay_begin(VkCommandBuffer cb, uint32_t width, uint32_t height, VkFo
         unsigned query = (FG_SOURCES*2+FG_OUTPUTS+(unsigned)F.current)*2;
         vkCmdResetQueryPool(cb,F.queries,query,2);
         vkCmdWriteTimestamp2(cb,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,F.queries,query);
+        if (fg_status_selected()) {
+            s->replay_begin_ticket_predicted=mtl_last_fence()+1;
+            s->replay_begin_epoch=s->capture_epoch;
+            s->replay_begin_cb=cb;
+            s->replay_begin_routed=(unsigned)vk_sections_active(cb);
+        }
     }
     int terminal=final == 1, capture=vk_fg_interpolating() && !terminal;
     fg_image *target = terminal ? &s->final : capture ? (final == 2 ? &s->ui_white : &s->ui_black) : &s->canvas;
@@ -2972,6 +2992,13 @@ void vk_fg_replay_end(VkCommandBuffer cb, int final) {
     if (F.current >= 0 && (final == 2 || (final == 1 && !vk_fg_adaptive()))) {
         vkCmdWriteTimestamp2(cb,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,F.queries,
             (FG_SOURCES*2+FG_OUTPUTS+(unsigned)F.current)*2+1);
+        if (fg_status_selected()) {
+            fg_source *s=&F.source[F.current];
+            s->replay_end_ticket_predicted=mtl_last_fence()+1;
+            s->replay_end_epoch=s->capture_epoch;
+            s->replay_end_cb=cb;
+            s->replay_end_routed=(unsigned)vk_sections_active(cb);
+        }
         if (final == 1) F.source[F.current].transferred = 1;
         fg_profile_source_mark((unsigned)F.current,FG_PROFILE_REPLAY);
     }
