@@ -177,6 +177,47 @@ Host correctness tests do not qualify Android scanout, device performance or
 arbitrary game motion. APP.md documents private-file provisioning and device
 profile selection.
 
+### Executed native shader coverage (2026-12-05)
+
+The backend at `d38d36e4ada3bcce9842f6c5446962ac6878dd0e` was exercised on the
+authorized Gaming desktop using WSL Ubuntu 22.04, Mesa 23.2.1 Lavapipe
+(`llvmpipe LLVM 15.0.7`), and NDK Clang 19 with its native Linux libc++ runtime.
+This was software Vulkan with synthetic moving images and the user's actual
+installed DLL, not the DLL-free shader mock or a Thor gameplay run.
+
+| Actual shader set | Model | Flow settings | Result |
+| --- | --- | --- | --- |
+| Native FP16 SPIR-V | Quality | 25%, 50%, 75%, 100% | 4/4 passed |
+| Native FP16 SPIR-V | Performance | 25%, 50%, 75%, 100% | 4/4 passed |
+| Native FP32 SPIR-V | Quality | 25%, 50%, 75%, 100% | 4/4 passed |
+| Native FP32 SPIR-V | Performance | 25%, 50%, 75%, 100% | 4/4 passed |
+| Translated DXBC, v1 compatibility | Quality and Performance | 50% | 2/2 passed |
+
+The four 25% cases used 960x536 inputs and nine simultaneous contexts. The other
+cases used the centered 256x256 motion fixture. Every case checked finite HDR RGB,
+preserved brightness above 1.0, deterministic output after poisoning scratch,
+GPU timestamps, distinct arbitrary phases, byte-identical midpoint behavior,
+multiple phases in one command buffer, and multiple recorded/in-flight primaries.
+Direct C ABI tests used the corresponding v2 native or v1 compatibility entry.
+
+A further four native tests (both models and precisions, 50% flow) checked motion
+orientation and the exact 2x/3x/4x phases, including 1/4, 1/3 and 2/3. Their
+endpoint centroids were 95.500 at phase 0 and 103.500 at phase 1, exactly matching
+the older/newer input boxes. Intermediate positions advanced within the expected
+bracket; distinct bytes alone were not treated as proof of correct time order.
+
+The inspected DLL was 7,521,280 bytes, SHA-256
+`626b196d799606cd4250b7b29e04228692ab70cf56a5d1bbb56d748c8219f0eb`.
+It contained complete 48-resource DXBC, native FP16 and native FP32 sets matching
+the selected interface. It remained in its installed location; no proprietary
+shader/DLL bytes were exported, and the test disabled the driver's disk cache.
+The host runtime emitted LLVM/libunwind JIT-registration warnings, retained in
+the local test logs; all listed tests exited successfully. These runs establish
+shader/interface correctness on that software driver, not Adreno compatibility,
+Android presentation, sustained output rate, input latency or gameplay quality.
+The integrated device checklist remains in
+[the FG.3 validation guide](../../../../../docs/fg3-neural-validation.md).
+
 ## Private mipmaps probe
 
 This is a default-off diagnostic, not a rendering-policy or synchronization fix.

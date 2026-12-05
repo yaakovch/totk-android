@@ -702,7 +702,7 @@ static void phase_pool_tests(Vulkan& vk) {
 
 static void fractional_tests(VkInstance instance,Vulkan& vk,LSFG_3_1::Context& context,
         const std::array<Core::Image,3>& owners,const char *dll,bool perf,float flow,
-        bool direct,bool hdr,unsigned bytes,const std::vector<uint8_t>& legacy) {
+        bool direct,bool hdr,unsigned bytes,const std::vector<uint8_t>& legacy,bool centered_fixture) {
     // Assert the shader ABI independently of the production offsetof used by
     // vkCmdUpdateBuffer, including the non-phase fields of the full 48-byte UBO.
     static_assert(sizeof(Pool::ConstantBuffer)==48 && offsetof(Pool::ConstantBuffer,timestamp)==28);
@@ -715,8 +715,10 @@ static void fractional_tests(VkInstance instance,Vulkan& vk,LSFG_3_1::Context& c
             data.pad!=std::array<uint32_t,3>{0,0,0})
             throw std::runtime_error("fractional uniform does not preserve the complete legacy shader ABI");
     }
-    const std::array<float,8> phases{0.0f,std::nextafter(0.0f,1.0f),.125f,.3f,.5f,
-        .75f,std::nextafter(1.0f,0.0f),1.0f};
+    // Include the exact fixed 2x/3x/4x fractions, along with arbitrary adaptive
+    // phases and endpoints. Existing indices below name .125/.3/.5/.75.
+    const std::array<float,11> phases{0.0f,std::nextafter(0.0f,1.0f),.125f,.3f,.5f,
+        .75f,std::nextafter(1.0f,0.0f),1.0f,.25f,1.f/3.f,2.f/3.f};
     const std::array<float,6> invalid{NAN,INFINITY,-INFINITY,-.001f,
         std::nextafter(0.0f,-1.0f),std::nextafter(1.0f,2.0f)};
     auto recorded=[&](const ProbeTrace& trace,float phase,unsigned pairs=1) {
@@ -745,7 +747,7 @@ static void fractional_tests(VkInstance instance,Vulkan& vk,LSFG_3_1::Context& c
         if (!refused || trace.dispatches || trace.phaseUpdates || trace.creates || trace.allocations)
             throw std::runtime_error("invalid fractional phase recorded commands or allocated resources");
     }
-    std::array<std::vector<uint8_t>,8> outputs;
+    std::array<std::vector<uint8_t>,11> outputs;
     for (unsigned i=0;i<phases.size();i++) {
         Core::CommandBuffer cb(vk.device,vk.commandPool); cb.begin();
         {
@@ -762,6 +764,31 @@ static void fractional_tests(VkInstance instance,Vulkan& vk,LSFG_3_1::Context& c
     }
     if (outputs[2]==outputs[3] || outputs[2]==outputs[5] || outputs[3]==outputs[5])
         throw std::runtime_error("moving user-DLL fixture did not distinguish .125/.3/.75 phases");
+    if (centered_fixture && hdr && std::strncmp(dll,"mock:",5)) {
+        // The real model must move from the older box (x=64..127) to the newer
+        // box (x=72..135). Distinct output bytes alone cannot detect reversed
+        // phase semantics or a midpoint-only motion estimate.
+        const auto extent=owners[0].getExtent();
+        std::array<double,11> centers;
+        for (unsigned i=0;i<phases.size();++i) {
+            uint64_t bright=0,xsum=0;
+            for (unsigned y=0;y<extent.height;++y) for (unsigned x=0;x<extent.width;++x) {
+                _Float16 rgba[4];
+                std::memcpy(rgba,outputs[i].data()+(size_t(y)*extent.width+x)*bytes,sizeof rgba);
+                if (float(rgba[0])>1.5f) { ++bright; xsum+=x; }
+            }
+            centers[i]=bright ? double(xsum)/bright : -1;
+            const double expected=95.5+8.0*phases[i];
+            std::printf("LSFG phase orientation: t=%.9g centroid=%.3f expected=%.3f\n",
+                phases[i],centers[i],expected);
+            const double tolerance=(phases[i]==0.f || phases[i]==1.f) ? .75 : 2.;
+            if (bright<5000 || bright>7300 || std::fabs(centers[i]-expected)>tolerance)
+                throw std::runtime_error("fractional model motion reverses or leaves the older/newer frame bracket");
+        }
+        if (centers[5]-centers[2]<2.0)
+            throw std::runtime_error("fractional model motion remains near the midpoint instead of advancing");
+        std::puts("PASS actual model phase orientation: older to newer, including exact 2x/3x/4x phases");
+    }
     // Many unique phase values in one primary must reuse exactly the same
     // preallocated resources. Drop this unsubmitted stream after inspecting it.
     {
@@ -1098,7 +1125,7 @@ int main(int argc,char **argv) {
         if (!hdr || wrong || history_changes || pixels.empty() || !std::isfinite(milliseconds) || milliseconds<=0)
             throw std::runtime_error("mock direct midpoint/layout/history/timestamp failure");
         std::puts("PASS MIT mock same-device pair, reduced-channel descriptors, borrowed device/command lifetime, all 30 timestamp markers and deterministic output");
-        fractional_tests(instance.handle(),vk,context,owners,argv[1],perf,flow,direct,hdr,bytes,reference);
+        fractional_tests(instance.handle(),vk,context,owners,argv[1],perf,flow,direct,hdr,bytes,reference,!edges);
         return 0;
     }
     uint64_t bright=0,xsum=0,nonfinite=0,bad_edges=0;
@@ -1129,7 +1156,7 @@ int main(int argc,char **argv) {
         (bright<5000 || bright>7300 || centroid<98 || centroid>102 || maximum<(hdr ? 1.8f : 0.8f))) ||
         !std::isfinite(milliseconds) || milliseconds<=0) throw std::runtime_error("transport midpoint/edge/history/timing assertion failed");
     std::puts("PASS actual LSFG pair + complete edges + independence from poisoned scratch + GPU timestamps");
-    fractional_tests(instance.handle(),vk,context,owners,argv[1],perf,flow,direct,hdr,bytes,reference);
+    fractional_tests(instance.handle(),vk,context,owners,argv[1],perf,flow,direct,hdr,bytes,reference,!edges);
     if (probeTest) probe_tests(instance.handle(),vk,context,owners,argv[1],perf,flow);
     return 0;
  } catch (const std::exception& e) { std::fprintf(stderr,"FAIL LSFG: %s\n",e.what()); return 1; }
