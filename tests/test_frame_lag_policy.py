@@ -49,12 +49,19 @@ class FrameLagPolicy(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix='frame-lag-policy-')
         cls.addClassCleanup(cls.temp.cleanup)
         directory = Path(cls.temp.name)
-        # Keep the platform #if and startup log in the compiled production block.
-        # These surrounding calls deliberately fail loudly if initialization moves.
+        # Keep the entire production selection, platform #if and startup logs.
+        # Backend initialization now also follows vkGetDeviceQueue; it is not
+        # part of this GPU-time policy and requires a live Vulkan device. Anchor
+        # at the policy's own declaration, retaining its clock-init boundary.
         source = (ROOT / 'games/totk/android/gfx/nvn_vk.c').read_text()
-        start = source.index('    vkGetDeviceQueue(V.dev, V.qfam, 0, &V.queue);\n')
-        start = source.index('\n', start) + 1
-        end = source.index('    ts_clock_init();', start)
+        first = '    int gpu_time_default_hardware = 0;\n'
+        last = '    ts_clock_init();\n'
+        if source.count(first) != 1 or source.count(last) != 1:
+            raise AssertionError('GPU-time startup policy must have unique extraction boundaries')
+        start = source.index(first)
+        end = source.index(last, start)
+        if source.index('    vkGetDeviceQueue(V.dev, V.qfam, 0, &V.queue);\n') >= start:
+            raise AssertionError('GPU-time policy must remain after device queue initialization')
         (directory / 'gpu_time_policy.inc').write_text(source[start:end])
         cls.probes = {}
         compile_flags = [shlex.split(os.environ.get(name, ''))
