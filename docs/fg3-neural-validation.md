@@ -2,12 +2,21 @@
 
 ## Status — 2026-12-05
 
-**Thor testing has resumed with baseline candidate `c59810d`.** Source changes
-made after that candidate, including the readiness, capacity and neural workload
-fixes below, require a new device build and verification. Host results do not
-establish Android driver compatibility, gameplay quality, sustained output rate,
-or physical scanout. Record the final APK identity, hash, build checks and device
-results separately; an available APK is not a device pass.
+**Thor validation is partial.** FG.3 (`c59810d`) supplied the baseline. FG.4
+(`bcaec86`, version code `10104`) was built, installed and partly tested after the
+readiness, capacity and neural workload repairs. Its LSFG Adaptive 73 result
+improved but remained below target; its MAKO 4× test ended at initialization when
+wireless access was lost, without a captured gameplay result.
+
+FG.5 (`566758845b66c109d6f46ad566f7a81916a697ca`, version code `10105`) has been
+built with the additional neural Adaptive count-policy correction. It is
+**not installed or device-tested**; FG.4 remains the installed test version and
+Thor remains offline. See the [build identities and validation record](fg4-thor-validation.md)
+for the APK hashes, [FG.5 draft download](https://github.com/yaakovch/totk-android/releases/tag/untagged-ccfb82eb9b7365558f87),
+executed checks and pending device matrix.
+
+Host results do not establish Android driver compatibility, gameplay quality,
+sustained output rate or physical scanout. An available APK is not a device pass.
 
 The existing [FG Lab packaging guide](fg-lab-build.md) and
 [fg.2 Thor findings](thor-frame-generation.md) provide background. Their earlier
@@ -32,8 +41,9 @@ status; Native and Original keep the saved engine choice inactive.
 The Adaptive target appears only in Adaptive and is remembered across profile
 changes. Fixed profiles ignore that saved target. Legacy persisted IDs
 `qcom2x`, `qcom3x`, `qcom4x` now identify engine-independent rate policies, preserving
-old settings. Generated profiles retain Handheld + Native HUD requirements and
-hide the irrelevant latency/GPU-feed controls while preserving saved values.
+old settings. The selected-engine fixed and Adaptive profiles retain Handheld +
+Native HUD requirements and hide the irrelevant latency/GPU-feed controls while
+preserving saved values. Original keeps its existing profile behavior.
 Changes apply to a new game process; the existing session comparison determines
 whether the action is Resume or Restart with new settings.
 

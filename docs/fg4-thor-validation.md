@@ -10,10 +10,10 @@ It was installed as an in-place update of `com.aure.totk.test`, preserving
 the existing game, shader cache, settings and save. The separate original
 application was not replaced.
 
-**The measurements below are the baseline, not verification of later repairs.**
-The next candidate must be recorded separately with its exact source, APK hash,
-installation and measured results. Host fixtures do not establish gameplay
-performance or image quality on Thor.
+**The Baseline observations subsection describes FG.3 only.** Candidate results
+below separately record the partial FG.4 device tests and the FG.5 build, which
+has not been installed or device-tested. FG.4 remains the installed test version.
+Host fixtures do not establish gameplay performance or image quality on Thor.
 
 ## Device and method
 
@@ -179,7 +179,27 @@ identical returned counts and original state fields on the legacy path.
 The once-per-300-present `[framegen-neural-count]` diagnostic records actual
 short intervals, retained history, debt, warmup and qualification transitions.
 GPU completion, API-slot selection and immutable presentation deadlines remain
-separate gates. The next APK/device run must qualify this correction.
+separate gates. The FG.5 device run must qualify this correction.
+
+### FG.5 build — not installed or device-tested
+
+`1.1.0-fg.5` / `10105` was built from the clean source
+`566758845b66c109d6f46ad566f7a81916a697ca`, including the additional neural Adaptive
+count-policy correction above. APK SHA-256:
+`0c31bc98276fcc1d885a751cf9ab2446f06457ed89ff251f88526ce80c7015c4`.
+The Android build, package audit and APK signature verification succeeded.
+These checks do not resolve the outstanding full-workflow limitations recorded
+under FG.4, and do not establish a device performance result for FG.5.
+
+The APK is available in the [FG.5 draft release](https://github.com/yaakovch/totk-android/releases/tag/untagged-ccfb82eb9b7365558f87).
+The draft targets the exact source commit above; later documentation commits do
+not change the built APK's identity.
+
+**FG.5 has not been installed or tested on Thor. FG.4 / `10104` remains
+installed.** Thor went offline during FG.4 MAKO 4× initialization and remains
+unreachable. There is no FG.5 gameplay, output-rate or visual-quality result.
+After reconnection, installation and a fresh device run must qualify the new
+planner and the remaining rate/tuning/lifecycle/import matrix.
 
 ### Repeatable hardware tuning check
 
