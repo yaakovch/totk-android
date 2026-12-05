@@ -7535,6 +7535,55 @@ static struct {
     uint64_t real, first_ns, last_ns, generated, generator_refused, phase[4], refused[FG_ADAPTIVE_REASONS];
     _Atomic uint64_t shown, missed, suppressed;
 } g_adaptive_stats;
+/* Recorder owner only. Runtime max_children==4 identifies Adaptive before the
+ * separate neural GPU cap; fixed x2/x3/x4 profiles advertise 1/2/3. Preserve
+ * the legacy count path for those profiles and for QCOM/Original. */
+static unsigned pres_adaptive_count_plan(uint64_t anchor,uint64_t refresh,
+        unsigned state,unsigned output_hz,unsigned max_children,int neural) {
+    if (!neural || !output_hz || max_children!=FG_ADAPTIVE_PLAN_CAPACITY)
+        return fg_adaptive_plan_outputs_target(&g_adaptive_plan,anchor,refresh,state,output_hz);
+    static struct {
+        unsigned presents,intervals,short_intervals,retained_short,debt_reads,warmup;
+        unsigned boundaries,qualification_drops,overflow_reads,grants;
+        uint64_t minimum_ns,maximum_ns,peak_debt_ns;
+    } stats;
+    const uint64_t period=fg_output_period(output_hz,refresh);
+    const uint64_t selected_period=period==refresh ? 0 : period;
+    const uint64_t previous=g_adaptive_plan.last_present_ns;
+    const uint64_t interval=anchor>previous ? anchor-previous : 0;
+    const unsigned old_ceiling=g_adaptive_plan.ceiling;
+    const int sample=state==FG_ADAPTIVE_ACTIVE && period && previous && interval &&
+        interval<=FG_ADAPTIVE_MAX_INTERVAL_NS && g_adaptive_plan.refresh_ns==refresh &&
+        g_adaptive_plan.output_period_ns==selected_period && g_adaptive_plan.retain_short_intervals;
+    unsigned count=fg_adaptive_plan_outputs_neural(&g_adaptive_plan,anchor,refresh,state,output_hz);
+    stats.presents++; stats.grants+=count;
+    if (sample) {
+        stats.intervals++;
+        if (!stats.minimum_ns || interval<stats.minimum_ns) stats.minimum_ns=interval;
+        if (interval>stats.maximum_ns) stats.maximum_ns=interval;
+        if (interval<=period) {
+            stats.short_intervals++;
+            if (old_ceiling && g_adaptive_plan.ceiling) stats.retained_short++;
+        }
+        if (g_adaptive_plan.debt_ns) stats.debt_reads++;
+        if (!g_adaptive_plan.ceiling) stats.warmup++;
+        if (old_ceiling && !g_adaptive_plan.ceiling) stats.qualification_drops++;
+        if (g_adaptive_plan.debt_ns==UINT64_MAX) stats.overflow_reads++;
+        if (g_adaptive_plan.debt_ns>stats.peak_debt_ns) stats.peak_debt_ns=g_adaptive_plan.debt_ns;
+    } else stats.boundaries++;
+    /* One aggregate per 300 neural Adaptive observations. A sparse custom
+     * target must never turn 0/1 count changes into per-present logging. */
+    if (stats.presents==300) {
+        FG_STATUS_LOG("[framegen-neural-count] last300-present target=%uHz period-ms=%.3f sampled=%u interval-range-ms=%.3f..%.3f short=%u retained-short=%u debt-reads=%u peak-debt-ms=%.3f warmup=%u qualification-drops=%u boundaries=%u overflow=%u grants=%u ceiling=%u demand-ema-ms=%.3f credit-ms=%.3f debt-ms=%.3f; count grants precede GPU/slot admission, unused grants are forfeited",
+            output_hz,period/1e6,stats.intervals,stats.minimum_ns/1e6,stats.maximum_ns/1e6,
+            stats.short_intervals,stats.retained_short,stats.debt_reads,stats.peak_debt_ns/1e6,
+            stats.warmup,stats.qualification_drops,stats.boundaries,stats.overflow_reads,
+            stats.grants,g_adaptive_plan.ceiling,g_adaptive_plan.interval_ns/1e6,
+            g_adaptive_plan.credit_ns/1e6,g_adaptive_plan.debt_ns/1e6);
+        memset(&stats,0,sizeof stats);
+    }
+    return count;
+}
 /* The queue remains bounded by presenter ownership. Adaptive inserts by slot,
  * with real before generated at equality; canceled jobs remain until their
  * covering GPU fence retires. Legacy FIFO is unchanged. g_win_mu held. */
@@ -10663,9 +10712,9 @@ enqueue:
             b->refresh_ns);
         g_adaptive_policy.display_anchor_ns=b->desired_ns;
         unsigned requested_output=runtime_fps_adaptive_output_hz();
-        unsigned planned=fg_adaptive_plan_outputs_target(&g_adaptive_plan,stamp.anchor_ns,
-            b->refresh_ns,state,requested_output);
         unsigned max_children=runtime_fps_adaptive_max_children();
+        unsigned planned=pres_adaptive_count_plan(stamp.anchor_ns,b->refresh_ns,state,
+            requested_output,max_children,neural);
         if (planned>max_children) planned=max_children; /* Unused grants are forfeited. */
         if (neural && (!neural_pair || !vk_fg_neural_active())) planned=0;
         if (neural) planned=vk_fg_neural_budget_children(planned);
