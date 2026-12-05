@@ -444,15 +444,56 @@ static struct {
 static struct { int budget_enabled; fg_budget_external budget;
     fg_budget_external_group adaptive_cost[FG_BUDGET_FRAMES]; } FQ;
 static int fg_generation[FG_OUTPUTS],fg_stats_mu,locks,unlocks;
-static int adaptive=1,output_hz=120,enabled=1;
+static int adaptive=1,output_hz=120,enabled=1,neural;
 static int vk_fg_adaptive(void) { return adaptive; }
 static unsigned runtime_fps_adaptive_output_hz(void) { return output_hz; }
 static int vk_fg_enabled(void) { return enabled; }
+static int vk_fg_neural_requested(void) { return neural; }
 static int vk_fg_generation_state(const int *state) { return *state; }
 static void pthread_mutex_lock(int *lock) { assert(!*lock); *lock=1; locks++; }
 static void pthread_mutex_unlock(int *lock) { assert(*lock); *lock=0; unlocks++; }
 '''
         probe = r'''
+static void expect_native(unsigned state,unsigned reason,uint64_t ticket) {
+    unsigned char before[sizeof F],external_before[sizeof FQ];
+    memcpy(before,&F,sizeof F); memcpy(external_before,&FQ,sizeof FQ);
+    int before_locks=locks,before_unlocks=unlocks;
+    vk_fg_completion_probe r=vk_fg_completion_preflight(2);
+    assert(r.state==state && r.reason==reason && r.ticket==ticket);
+    assert(r.frame==F.output_budget_frame[2] && !r.external_pending);
+    /* Observation must preserve both source ownership and the entire cost
+       ledger, even on refusal; completion remains a separate operation. */
+    assert(!memcmp(before,&F,sizeof F) && !memcmp(external_before,&FQ,sizeof FQ));
+    assert(locks==before_locks+1 && unlocks==before_unlocks+1 && !fg_stats_mu);
+}
+static void native_case(unsigned children,unsigned failure) {
+    memset(&F,0,sizeof F); memset(&FQ,0,sizeof FQ);
+    F.output[2]=(test_output){.busy=1,.ended=1,.source=1,.previous=0};
+    F.output_budget_frame[2]=3;
+    /* The second selector also encounters an unusable external sidecar.
+       Both neural engines must select the renderer's native ticket policy. */
+    FQ.budget_enabled=neural==2;
+    fg_budget_sample(&F.budget,1,8,1); fg_budget_seal(&F.budget,1,1);
+    fg_budget_sample(&F.budget,2,8,1); fg_budget_seal(&F.budget,2,2);
+    fg_budget_sample(&F.budget,3,8,1);
+    fg_budget_synthetic(&F.budget,4,3+children);
+    for(unsigned retry=0;retry<3;retry++)
+        expect_native(VK_FG_COMPLETION_PENDING,VK_FG_COMPLETION_UNSEALED,0);
+    fg_budget_seal(&F.budget,3,3+children);
+    expect_native(VK_FG_COMPLETION_PENDING,VK_FG_COMPLETION_GPU_PENDING,3+children);
+    for(unsigned child=1;child<=children;child++) {
+        fg_budget_sample(&F.budget,3+child,
+            failure==2 ? FG_BUDGET_TARGET_MS/children : 1,
+            !(failure==1 && child==children));
+        if(child<children)
+            expect_native(VK_FG_COMPLETION_PENDING,VK_FG_COMPLETION_GPU_PENDING,3+children);
+    }
+    expect_native(failure ? VK_FG_COMPLETION_REFUSED : VK_FG_COMPLETION_READY,
+        failure==1 ? VK_FG_COMPLETION_INVALID :
+        failure==2 ? VK_FG_COMPLETION_OVERLOAD : VK_FG_COMPLETION_NONE,3+children);
+    F.output_budget_frame[2]+=FG_BUDGET_FRAMES;
+    expect_native(VK_FG_COMPLETION_REFUSED,VK_FG_COMPLETION_IDENTITY,0);
+}
 int main(void) {
     /* Inactive/legacy/prepared/override callers retain ordinary completion.
        No output state, mutex or actual-cost policy is consumed in these paths. */
@@ -508,6 +549,11 @@ int main(void) {
     enabled=1; F.output[2].ended=0;
     assert(vk_fg_completion_preflight(2).reason==VK_FG_COMPLETION_OUTPUT_STATE);
     assert(F.output[2].busy==1 && locks==unlocks && !fg_stats_mu);
+    /* Execute the production preflight and native helper for 2x/3x/4x,
+       retaining pending siblings and refusing invalid or over-budget work. */
+    for(neural=1;neural<=2;neural++)
+        for(unsigned children=1;children<=3;children++)
+            for(unsigned failure=0;failure<3;failure++) native_case(children,failure);
     puts("production native completion preflight: owned pending jobs and legacy modes passed");
 }
 '''
