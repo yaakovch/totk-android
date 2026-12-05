@@ -51,6 +51,31 @@ struct ContextTest {
 };
 }
 using namespace LSFG;
+static uint32_t native_shader_features(const Core::Device& device) {
+    VkPhysicalDeviceVulkan12Features f12{.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 f2{.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,.pNext=&f12};
+    vkGetPhysicalDeviceFeatures2(device.getPhysicalDevice(),&f2);
+    // Core::Device explicitly enables these when supported. Do not infer this
+    // for an arbitrary borrowed game device; the production ABI takes flags.
+    return (f12.shaderFloat16 ? TOTK_LSFG_FEATURE_FLOAT16:0) |
+        (f2.features.shaderStorageImageExtendedFormats ? TOTK_LSFG_FEATURE_STORAGE_EXTENDED_FORMATS:0) |
+        (f2.features.shaderStorageImageWriteWithoutFormat ? TOTK_LSFG_FEATURE_STORAGE_WRITE_WITHOUT_FORMAT:0);
+}
+static bool native_half_requested() {
+    const char *value=std::getenv("LSFG_TEST_FP16");
+    return !value || std::strcmp(value,"0");
+}
+static int initialize_test_backend(VkInstance instance,const Vulkan& vk,const char *dll,
+        bool performance,float flow,char error[256]) {
+    if (std::getenv("LSFG_TEST_NATIVE"))
+        return totk_lsfg_initialize_v2(vkGetInstanceProcAddr,instance,vk.device.getPhysicalDevice(),
+            vk.device.handle(),vk.device.getComputeQueue(),vk.device.getComputeFamilyIdx(),
+            vk.device.supportsNullDescriptor(),dll,performance,flow,native_shader_features(vk.device),
+            native_half_requested(),error);
+    return totk_lsfg_initialize(vkGetInstanceProcAddr,instance,vk.device.getPhysicalDevice(),
+        vk.device.handle(),vk.device.getComputeQueue(),vk.device.getComputeFamilyIdx(),
+        vk.device.supportsNullDescriptor(),dll,performance,flow,error);
+}
 static void check(VkResult r,const char *what) {
     if (r!=VK_SUCCESS) throw std::runtime_error(std::string(what)+": "+std::to_string(r));
 }
@@ -389,9 +414,7 @@ static void probe_tests(VkInstance instance,Vulkan& vk,LSFG_3_1::Context& refere
     auto expect=[&](int result,bool success,const char *what) {
         probe_expect(result,success,error,what); error[0]=0;
     };
-    expect(totk_lsfg_initialize(vkGetInstanceProcAddr,instance,vk.device.getPhysicalDevice(),
-        vk.device.handle(),vk.device.getComputeQueue(),vk.device.getComputeFamilyIdx(),
-        vk.device.supportsNullDescriptor(),dll,perf,flow,error),true,"probe ABI initialization");
+    expect(initialize_test_backend(instance,vk,dll,perf,flow,error),true,"probe ABI initialization");
     std::array<totk_lsfg_image,3> images;
     for (unsigned i=0;i<3;++i) images[i]={owners[i].handle(),owners[i].getView(),owners[i].getFormat()};
     const auto extent=owners[0].getExtent();
@@ -825,9 +848,7 @@ static void fractional_tests(VkInstance instance,Vulkan& vk,LSFG_3_1::Context& c
         auto expect=[&](int result,bool success,const char *what) {
             probe_expect(result,success,error,what); error[0]=0;
         };
-        expect(totk_lsfg_initialize(vkGetInstanceProcAddr,instance,vk.device.getPhysicalDevice(),
-            vk.device.handle(),vk.device.getComputeQueue(),vk.device.getComputeFamilyIdx(),
-            vk.device.supportsNullDescriptor(),dll,perf,flow,error),true,"fractional C ABI initialization");
+        expect(initialize_test_backend(instance,vk,dll,perf,flow,error),true,"fractional C ABI initialization");
         std::array<totk_lsfg_image,3> images;
         for (unsigned i=0;i<3;i++) images[i]={owners[i].handle(),owners[i].getView(),owners[i].getFormat()};
         const auto extent=owners[0].getExtent();
@@ -891,14 +912,17 @@ int main(int argc,char **argv) {
     if (drs && !hdr) throw std::runtime_error("DRS crop fixture requires float HDR poison");
     float flow=0.5f;
     if (const char* s=std::getenv("LSFG_TEST_FLOW")) flow=std::strtof(s,nullptr);
+    Core::Instance instance;
+    Core::Device owned(instance,0x1463ABAC);
+    const auto native=(!mock && std::getenv("LSFG_TEST_NATIVE")) ?
+        lsfg_user_shader_set(argv[1],perf,native_shader_features(owned),native_half_requested()) : LsfgShaders{};
+    if (native.load) std::printf("LSFG host shader set: %s (%s)\n",lsfg_shader_set_name(native.set),native.reason.c_str());
     auto shaders=mock ? std::function<std::vector<uint8_t>(const std::string&)>(
         [directory=std::string(argv[1]+5)](const std::string& name) {
             std::ifstream file(directory+(name=="generate" ? "/generate.spv" : "/noop.spv"),std::ios::binary);
             if (!file) throw std::runtime_error("missing mock shader");
             return std::vector<uint8_t>(std::istreambuf_iterator<char>(file),{});
-        }) : lsfg_user_shaders(argv[1],perf);
-    Core::Instance instance;
-    Core::Device owned(instance,0x1463ABAC);
+        }) : native.load ? native.load : lsfg_user_shaders(argv[1],perf);
     Vulkan vk{.device={owned.getPhysicalDevice(),owned.handle(),owned.getComputeQueue(),
         owned.getComputeFamilyIdx(),owned.supportsNullDescriptor()},
         .generationCount=1,.flowScale=1.0f/flow,.isHdr=hdr,.performance=perf};

@@ -141,7 +141,15 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
 ```
 
 For direct same-device coverage add `LSFG_TEST_DIRECT=1`; select reduced channels
-with `LSFG_TEST_PERF=1`, and flow with `LSFG_TEST_FLOW=0.5/0.75/1.0`.
+with `LSFG_TEST_PERF=1`, and flow with `LSFG_TEST_FLOW=0.25/0.5/0.75/1.0`.
+At 25% flow, use at least 512 pixels on both input axes (for example 960x536):
+the complete model pyramid needs at least 128 analysis pixels per axis.
+Set `LSFG_TEST_NATIVE=1` to select the DLL's native SPIR-V interface and exercise
+the v2 ABI with the standalone device's actual enabled features. With this set,
+`LSFG_TEST_FP16=1` prefers native FP16 and `LSFG_TEST_FP16=0` requests native FP32;
+the test prints the selected set and fallback reason. Omitting `LSFG_TEST_NATIVE`
+retains the translated DXBC compatibility test. The user's DLL remains in place;
+none of its bytes or derived shaders are written by the harness.
 For DLL-free execution, compile the MIT `tests/lsfg_mock_{noop,generate}.comp`
 with `glslangValidator -V --target-env vulkan1.3` to `noop.spv` and `generate.spv`
 inside a scratch directory, then use `lsfgtest mock:/absolute/scratch/path rgba16f`.

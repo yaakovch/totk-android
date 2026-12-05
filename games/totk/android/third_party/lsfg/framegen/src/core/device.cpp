@@ -136,6 +136,14 @@ Device::Device(const Instance& instance, uint64_t deviceUUID) {
     };
     vkGetPhysicalDeviceFeatures2(*physicalDevice, &featsProbe);
     const bool hasFloat16 = fp16Probe.shaderFloat16 == VK_TRUE;
+    // The host harness can run the dll's native SPIR-V sets. Enable their
+    // storage-image features when supported; the game's borrowed device has
+    // its own independently reported enabled-feature contract.
+    const VkPhysicalDeviceFeatures storageFeatures{
+        .shaderStorageImageExtendedFormats = featsProbe.features.shaderStorageImageExtendedFormats,
+        .shaderStorageImageReadWithoutFormat = featsProbe.features.shaderStorageImageReadWithoutFormat,
+        .shaderStorageImageWriteWithoutFormat = featsProbe.features.shaderStorageImageWriteWithoutFormat,
+    };
 
     // create logical device
     const float queuePriority{1.0F}; // highest priority
@@ -171,7 +179,8 @@ Device::Device(const Instance& instance, uint64_t deviceUUID) {
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &computeQueueDesc,
         .enabledExtensionCount = static_cast<uint32_t>(enabledExtensions.size()),
-        .ppEnabledExtensionNames = enabledExtensions.data()
+        .ppEnabledExtensionNames = enabledExtensions.data(),
+        .pEnabledFeatures = &storageFeatures
     };
     VkDevice deviceHandle{};
     res = vkCreateDevice(*physicalDevice, &deviceCreateInfo, nullptr, &deviceHandle);
