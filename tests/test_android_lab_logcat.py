@@ -100,7 +100,8 @@ int main(int argc, char **argv) {
 
     def test_nonselected_or_invalid_profile_does_not_enable(self):
         for key, value in (('TOTK_FRAMEGEN', 'off'), ('TOTK_FRAMEGEN', 'locked'),
-                           ('TOTK_FRAMEGEN_ENGINE', 'lsfg'), ('TOTK_FG_ADAPTIVE_SLOTS', '1'),
+                           ('TOTK_FRAMEGEN_ENGINE', 'lsfg'), ('TOTK_FRAMEGEN_ENGINE', 'mako'),
+                           ('TOTK_FG_ADAPTIVE_SLOTS', '1'),
                            ('TOTK_FG_ADAPTIVE_SLOTS', 'invalid'), ('TOTK_FG_OUTPUT_HZ', '0120'),
                            ('TOTK_FG_OUTPUT_HZ', '121'), ('TOTK_FG_OUTPUT_HZ', '')):
             with self.subTest(key=key, value=value):

@@ -1787,7 +1787,10 @@ __attribute__((unused)) static void android_package_name(const char *private_fil
  * the existing mirror remains the sole implementation and owns its overhead. */
 static void android_lab_logcat_diagnostic(void) {
 #if defined(TOTK_FG_LAB_DIAG_LOGCAT) && TOTK_FG_LAB_DIAG_LOGCAT == 1
-    if (getenv("TOTK_LOGCAT") != NULL ||
+    const char *engine=getenv("TOTK_FRAMEGEN_ENGINE");
+    /* This existing diagnostic arm was qualified only for QCOM. Expanding
+     * output timeline engines must not silently broaden experimental flags. */
+    if (!engine || strcmp(engine,"qcom") || getenv("TOTK_LOGCAT") != NULL ||
             !fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),getenv("TOTK_FRAMEGEN_ENGINE"),
                 getenv("TOTK_FG_ADAPTIVE_SLOTS"),getenv("TOTK_FG_OUTPUT_HZ"))) return;
     if (setenv("TOTK_LOGCAT","1",0)==0)
@@ -1799,7 +1802,9 @@ static void android_lab_logcat_diagnostic(void) {
  * Apply before any driver initialization; report only after the mirror starts. */
 static int android_lab_noslabcs_diagnostic(void) {
 #if defined(TOTK_FG_LAB_DIAG_NOSLABCS) && TOTK_FG_LAB_DIAG_NOSLABCS == 1
-    if (!fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),getenv("TOTK_FRAMEGEN_ENGINE"),
+    const char *engine=getenv("TOTK_FRAMEGEN_ENGINE");
+    if (!engine || strcmp(engine,"qcom") ||
+            !fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),engine,
             getenv("TOTK_FG_ADAPTIVE_SLOTS"),getenv("TOTK_FG_OUTPUT_HZ"))) return 0;
     if (getenv("TU_DEBUG") != NULL || getenv("TOTK_FRAMEGEN_LEAD_REFRESHES") != NULL) return 2;
     if (setenv("TU_DEBUG","noslabcs",0)) return -1;
