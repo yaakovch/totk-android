@@ -313,6 +313,24 @@ int main(void) {
     expected=fg_budget_reserve(&ordinary,3);
     assert(fg_budget_reserve_work()==(expected.status==FG_BUDGET_ACCEPT));
     assert(!memcmp(&ordinary,&F.budget,sizeof ordinary) && !locked);
+    /* Sparse arbitrary targets alternate zero/one requests. Their diagnostic
+     * must not write logcat on every request-count transition. */
+    memset(&F,0,sizeof F); engine=VK_FG_NEURAL_MAKO; interval(1,10); interval(2,10);
+    int before=logs;
+    for (unsigned frame=3;frame<603;frame++) {
+        unsigned requested=frame&1;
+        assert(vk_fg_neural_budget_children(requested)==requested);
+        interval(frame,10);
+    }
+    assert(logs-before<=3);
+    /* Real material refusal/admission transitions are also rate bounded. */
+    before=logs;
+    for (unsigned frame=603;frame<903;frame++) {
+        F.budget.cooldown_until=frame&1 ? frame+1 : 0;
+        assert(vk_fg_neural_budget_children(1)==!(frame&1));
+        interval(frame,10);
+    }
+    assert(logs-before<=11);
     puts("neural renderer admission: passed");
 }
 '''

@@ -1295,16 +1295,21 @@ unsigned vk_fg_neural_budget_children(unsigned requested) {
     if (requested && !admitted) {
         F.budget_pre_skips[F.budget_pre.status==FG_BUDGET_OVERLOAD]++; F.budget_skips++;
     }
-    static unsigned last_requested=~0u,last_admitted=~0u,last_reason=~0u;
+    static unsigned last_class=~0u;
     static uint64_t last_log;
     const fg_budget_decision *d=&F.neural_budget.decision;
-    if (requested!=last_requested || admitted!=last_admitted || d->reason!=last_reason ||
-            frame-last_log>=300) {
+    unsigned admission_class=d->status==FG_BUDGET_ACCEPT ?
+        (d->probe ? 0u : admitted<requested ? 1u : 2u) : 3u+d->reason;
+    /* Fractional targets legitimately alternate zero/one child every tick.
+     * Ignore idle ticks and bound even material state changes to one per30
+     * real frames, with a periodic cost sample after300 real frames. */
+    if (requested && (!last_log || frame<last_log || frame-last_log>=300 ||
+            (admission_class!=last_class && frame-last_log>=30))) {
         FG_STATUS_LOG("[framegen-neural-budget] frame=%llu requested-children=%u admitted-children=%u real-ms=%.3f fresh-child-ms=%.3f reused-child-ms=%.3f predicted-incremental-ms=%.3f predicted-total-ms=%.3f ceiling-ms=%.3f probe=%u reason=%s fresh-samples=%u reused-samples=%u; prediction only, completion requires full current actual interval",
             (unsigned long long)frame,requested,admitted,d->real_ms,F.neural_budget.fresh_ms,
             F.neural_budget.reused_ms,d->incremental_ms,d->total_ms,FG_BUDGET_TARGET_MS,
             d->probe,fg_dispatch_budget_reason((int)d->reason),F.neural_budget.fresh_samples,F.neural_budget.reused_samples);
-        last_requested=requested; last_admitted=admitted; last_reason=d->reason; last_log=frame;
+        last_class=admission_class; last_log=frame;
     }
     pthread_mutex_unlock(&fg_stats_mu);
     return admitted;
