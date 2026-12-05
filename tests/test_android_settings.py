@@ -24,7 +24,9 @@ ALLOWED = {'TOTK_FPS60', 'TOTK_GPU_TIME', 'TOTK_FRAMEGEN', 'TOTK_REALTIME', 'TOT
            'TOTK_UNCAPPED', 'TOTK_UNCAPPED_HZ', 'TOTK_UNCAPPED_INTERVAL', 'TOTK_UNCAPPED_DISPLAY_LOCK',
            'TOTK_FRAME_RATE_HINT', 'TOTK_FRAME_RATE_HINT_HZ',
            'TOTK_FRAMEGEN_ENGINE', 'TOTK_FG_ADAPTIVE_SLOTS', 'TOTK_FG_OUTPUT_HZ', 'TOTK_FG_REAL_CAP_HZ',
-           'TOTK_FG_ASYNC_RETIRE', 'TOTK_FG_ADAPTIVE_BACKPRESSURE'}
+           'TOTK_FG_ASYNC_RETIRE', 'TOTK_FG_ADAPTIVE_BACKPRESSURE',
+           'TOTK_LSFG_PERF', 'TOTK_LSFG_FLOW', 'TOTK_LSFG_FP16',
+           'TOTK_MAKO_PERF', 'TOTK_MAKO_FLOW', 'TOTK_MAKO_FP16'}
 FRONTEND = TOTK / 'runtime/frontend_android.c'
 FRAMEGEN = ['TOTK_FPS60=0', 'TOTK_FRAMEGEN=locked', 'TOTK_REALTIME=1', 'TOTK_FRAME_LAG=0', 'TOTK_FPS_AUTO=0', 'DM_PRESENT_HZ=60',
             'DM_PRESENT_INTERVAL=game', 'TOTK_PRESENT_SLOTS=1', 'TOTK_VK_PRESENT=ahb', 'TOTK_ACQUIRE_SLACK=0',
@@ -561,8 +563,10 @@ class SettingsTests(unittest.TestCase):
                 serialized = ' '.join(f'{key}={value}' for key, value in selected.items())
                 self.assertEqual(self.run_probe('output ' + serialized)[0].split('|'), before)
                 keys = before[-1].split(',')
-                self.assertEqual(keys, ['frame_output'] + (['frame_gen_target'] if profile == 'adaptive' else [])
-                                 + ['render_res', 'latency', 'gpu_feed'])
+                expected_keys = (['frame_output', 'frame_gen_engine']
+                                 + (['frame_gen_target'] if profile == 'adaptive' else []) + ['render_res']
+                                 if profile in MULTI_FRAMEGEN else ['frame_output', 'render_res', 'latency', 'gpu_feed'])
+                self.assertEqual(keys, expected_keys)
                 self.assertNotIn('frame_rate', keys)
                 self.assertNotIn('frame_gen', keys)
 
@@ -609,9 +613,79 @@ class SettingsTests(unittest.TestCase):
             self.assertIn(f'Game up to {min(60, target)} fps', hint)
             self.assertIn('frame_gen_target', keys)
         _, name, game, hint, explanation, _ = self.run_probe('output frame_gen=qcom4x')[0].split('|')
-        self.assertEqual((name, game), ('120 fps · Thor 4×', 'up to 30 fps'))
+        self.assertEqual((name, game), ('120 fps · 4×', 'up to 30 fps'))
         self.assertIn('30 real + up to 90 generated fps', hint)
         self.assertIn('toward 120 total fps', explanation)
+
+    def test_each_engine_keeps_every_output_profile_atomic(self):
+        for engine in ('qcom', 'lsfg', 'mako'):
+            for profile, (real_cap, output_cap) in MULTI_FRAMEGEN.items():
+                with self.subTest(engine=engine, profile=profile):
+                    body = dict(line.split('=', 1) for line in self.env(frame_gen=profile, frame_gen_engine=engine))
+                    self.assertEqual(body['TOTK_FRAMEGEN_ENGINE'], engine)
+                    self.assertEqual(body['TOTK_FG_REAL_CAP_HZ'], str(real_cap))
+                    self.assertEqual(body['TOTK_FG_OUTPUT_HZ'], str(output_cap))
+                    self.assertEqual(body['TOTK_FRAMEGEN'], 'adaptive')
+                    self.assertEqual(body['TOTK_OPERATION_MODE'], 'handheld')
+                    self.assertEqual(body['TOTK_NATIVE_UI'], '1')
+                    if engine != 'qcom':
+                        prefix = 'TOTK_' + engine.upper() + '_'
+                        self.assertEqual({k: v for k, v in body.items() if k.startswith(prefix)},
+                                         {prefix + 'PERF': '1', prefix + 'FLOW': '0.5', prefix + 'FP16': '1'})
+                    inactive = 'TOTK_MAKO_' if engine == 'lsfg' else 'TOTK_LSFG_'
+                    self.assertFalse(any(k.startswith(inactive) for k in body))
+
+    def test_model_quality_flow_and_precision_apply_only_to_selected_engine(self):
+        for engine in ('lsfg', 'mako'):
+            other = 'mako' if engine == 'lsfg' else 'lsfg'
+            for quality in ('performance', 'quality'):
+                for flow in ('0.25', '0.5', '0.75', '1.0'):
+                    for precision in ('auto', 'fp32'):
+                        with self.subTest(engine=engine, quality=quality, flow=flow, precision=precision):
+                            preferences = {engine + '_quality': quality, engine + '_flow': flow, engine + '_precision': precision,
+                                           other + '_quality': 'quality', other + '_flow': '1.0', other + '_precision': 'fp32'}
+                            body = dict(line.split('=', 1) for line in self.env(frame_gen='qcom4x', frame_gen_engine=engine, **preferences))
+                            prefix = 'TOTK_' + engine.upper() + '_'
+                            self.assertEqual(body[prefix + 'PERF'], '1' if quality == 'performance' else '0')
+                            self.assertEqual(body[prefix + 'FLOW'], flow)
+                            self.assertEqual(body[prefix + 'FP16'], '1' if precision == 'auto' else '0')
+                            self.assertFalse(any(k.startswith('TOTK_' + other.upper() + '_') for k in body))
+
+    def test_engine_and_tuning_changes_cannot_enable_native_or_original_generation(self):
+        for engine in ('qcom', 'lsfg', 'mako'):
+            for generation in ('off', 'on'):
+                for rate in ('30', '40', '60', 'unlimited'):
+                    with self.subTest(engine=engine, generation=generation, rate=rate):
+                        before = self.env(frame_gen=generation, frame_rate=rate)
+                        after = self.env(frame_gen=generation, frame_rate=rate, frame_gen_engine=engine,
+                                         lsfg_quality='quality', lsfg_flow='1.0', lsfg_precision='fp32',
+                                         mako_quality='quality', mako_flow='0.25', mako_precision='fp32')
+                        self.assertEqual(after, before)
+        retained = self.values(self.run_probe('set frame_gen_engine=mako mako_flow=0.25 frame_output=qcom4x frame_output=native40')[0])
+        self.assertEqual((retained['frame_gen_engine'], retained['mako_flow'], retained['frame_rate']), ('mako', '0.25', '40'))
+
+    def test_switching_engine_retains_tuning_without_stale_environment(self):
+        commands = []
+        expected = []
+        for first in ('qcom', 'lsfg', 'mako'):
+            for second in ('qcom', 'lsfg', 'mako'):
+                commands.append(f'envset en-GB frame_output=adaptive frame_gen_target=73 frame_gen_engine={first} '
+                                f'lsfg_flow=0.25 mako_flow=0.75 frame_gen_engine={second}')
+                expected.append(self.run_probe(f'env en-GB frame_gen=adaptive frame_gen_target=73 frame_gen_engine={second} '
+                                               'lsfg_flow=0.25 mako_flow=0.75')[0])
+        self.assertEqual(self.run_probe(*commands), expected)
+
+    def test_model_options_validate_canonical_values_and_defaults_preserve_frame_policy(self):
+        stored = self.values(self.run_probe('stored frame_gen_engine=unknown lsfg_quality=bad lsfg_flow=0.50 lsfg_precision=fp16 '
+                                           'mako_quality=bad mako_flow=1 mako_precision=bad')[0])
+        self.assertEqual(stored['frame_gen_engine'], 'qcom')
+        for engine in ('lsfg', 'mako'):
+            self.assertEqual([stored[engine + key] for key in ('_quality', '_flow', '_precision')], ['performance', '0.5', 'auto'])
+        reset = self.values(self.run_probe('defaults generation QCS8550 frame_gen=qcom4x frame_gen_engine=mako '
+                                          'mako_quality=quality mako_flow=0.25 mako_precision=fp32 frame_gen_target=73')[0])
+        self.assertEqual((reset['frame_gen'], reset['frame_rate'], reset['frame_gen_target']), ('qcom4x', '30', '73'))
+        self.assertEqual((reset['frame_gen_engine'], reset['mako_quality'], reset['mako_flow'], reset['mako_precision']),
+                         ('qcom', 'performance', '0.5', 'auto'))
 
     def test_adaptive_target_accepts_all_integer_targets_and_only_canonical_values(self):
         targets = tuple(str(n) for n in range(30, 121))

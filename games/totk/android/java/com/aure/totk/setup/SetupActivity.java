@@ -85,8 +85,8 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     static final String EXTRA_UPDATE_AUTH = "com.aure.totk.setup.UPDATE_AUTH";
     private static final String[] ALL_ROLES = {"romfs", "exefs", "base", "update", "keys"};
     private static final int REQ_PICK = 100, REQ_DRIVER = 900, REQ_NOTIFY = 901, REQ_EXPORT = 902, REQ_IMPORT_ZIP = 903, REQ_IMPORT_TREE = 904, REQ_MIRROR = 905,
-            REQ_DATA_FOLDER = 906, REQ_ACCESS = 907;
-    private static final String[] TABS = {Settings.PERFORMANCE, Settings.PICTURE, Settings.SCREEN};
+            REQ_DATA_FOLDER = 906, REQ_ACCESS = 907, REQ_LSFG_DLL = 911, REQ_MAKO_MODEL = 912;
+    private static final String[] TABS = {Settings.PERFORMANCE, Settings.GENERATION, Settings.PICTURE, Settings.SCREEN};
 
     private enum Screen { WELCOME, SETUP_STORAGE, ROUTE, FILES, UPDATES, UPDATE_DOWNLOAD, INSTALL, ERROR, INTERRUPTED, HOME, GRAPHICS, CONTROLS, DATA, STORAGE, ABOUT, LICENSES,
         LICENSE_TEXT, CONFIRM_DELETE, SAVE_ERROR, SAVES, BACKUPS, SAVE_IMPORT, SAVE_CONFLICT, CHOICE }
@@ -105,6 +105,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     /** Graphics opened as setup's last step ("Choose graphics"). */
     private boolean setupFinished;
     private boolean ui, playAfterStop, busy;
+    private boolean generationImportBusy;
     private boolean sharingDetails;
     private String note = "", licence = "";
     private String gameError;
@@ -946,6 +947,18 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     private void launchGame(boolean anyway) {
         if (settings == null) settings = SettingsStore.load(this);
         if (routeRunningGame(anyway)) return;
+        if (generationImportBusy) { showNote("Wait for the frame-generation import to finish."); return; }
+        String generationProblem = FrameGenerationAssets.startProblem(getFilesDir(), settings);
+        if (generationProblem != null) {
+            if (!ui) showUi();
+            String engine = settings.get("frame_gen_engine");
+            openChoice("data", "Frame generation", "Model files are required", generationProblem,
+                    new Object[]{"fg:import", engine.equals("lsfg") ? "Import Lossless.dll" : "Import MAKO model folder", "Choose your files", false,
+                            (Runnable) () -> { back(); tab = Settings.GENERATION; if (screen != Screen.GRAPHICS) go(Screen.GRAPHICS); else render(); pickGenerationAssets(engine); }},
+                    new Object[]{"fg:native", "Use Native 30 fps", "Turn generation off and keep the engine choice for later", false,
+                            (Runnable) () -> { back(); settings.set("frame_output", "native30"); changed(); launchGame(anyway); }});
+            return;
+        }
         if (!InstallState.read(this).seedUsable()) {
             seedRefused = true;
             if (!ui) showUi();
@@ -1386,13 +1399,14 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         String chip = wideChip ? Strings.SETUP_COMPLETE
                 : tab.equals(Settings.PERFORMANCE) ? detected()
                 : tab.equals(Settings.PICTURE) ? Strings.presetChip(settings.preset())
+                : tab.equals(Settings.GENERATION) ? (settings.multiFrameGeneration() ? Strings.frameOutputName(settings) : "Choose a generated Frame output to activate")
                 : screenChip();
         statusChip = header("gfx", setupFinished ? Strings.CHOOSE_GRAPHICS : Strings.GRAPHICS, Widgets.Chip.OK, chip);
         LinearLayout tabs = Widgets.row(this);
         tabs.setGravity(Gravity.TOP);
         Widgets.Key left = new Widgets.Key(this, "L", 38);
         tabs.addView(left, Widgets.margins(Widgets.size(-2, -2), 0, 19, 10, 0));
-        String[] names = {Strings.TAB_PERFORMANCE, Strings.TAB_PICTURE, Strings.TAB_SCREEN}, icons = {"perf", "picture", "screen"};
+        String[] names = {Strings.TAB_PERFORMANCE, Strings.TAB_GENERATION, Strings.TAB_PICTURE, Strings.TAB_SCREEN}, icons = {"perf", "gfx", "picture", "screen"};
         for (int i = 0; i < TABS.length; i++) {
             String id = TABS[i];
             Widgets.Tab t = new Widgets.Tab(this, icons[i], names[i], v -> { if (!tab.equals(id)) { tab = id; restoreFocus = PRIMARY; render(); } });
@@ -1424,17 +1438,20 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         List<String> keys = new ArrayList<>();
         switch (tab) {
             case Settings.PERFORMANCE: keys.addAll(Arrays.asList(settings.performanceKeys())); break;
+            case Settings.GENERATION: keys.addAll(Arrays.asList(settings.generationKeys())); break;
             case Settings.PICTURE: keys.addAll(Arrays.asList("upscaler", "sharpness", "aa", "shadows")); break;
             default:
                 keys.addAll(Arrays.asList("console_mode", "native_hud", "overlay", "overlay_pos"));
                 if (SettingsStore.secondaryDisplay(this)) keys.add("second_screen");
         }
         for (String key : keys) settingRow(list, key);
+        if (tab.equals(Settings.GENERATION) && !settings.get("frame_gen_engine").equals("qcom")) generationAssetsRow(list);
         detailPanel();
         if (setupFinished) {
             // Setup's last step: the recommended preset is selected; one press on Start game plays.
             String preset = settings.preset();
-            primary = presetCards.get(presetCards.containsKey(preset) ? preset : "balanced");
+            primary = tab.equals(Settings.PERFORMANCE) ? presetCards.get(presetCards.containsKey(preset) ? preset : "balanced")
+                    : settingRows.get(keys.get(0));
             Widgets.Action start = new Widgets.Action(this, gameActionLabel(), true, v -> startGame());
             start.setTag("start");
             board.put(start, 1100, 886, Widgets.Board.WRAP, Widgets.Board.WRAP, Widgets.Board.END, Widgets.Board.END);
@@ -1442,6 +1459,83 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         refreshSettings();
         prompts(prompt("Y", Strings.P_DEFAULTS, v -> defaults()), prompt(tab.equals(Settings.PICTURE) ? Widgets.Key.DPAD : "A",
                 tab.equals(Settings.PICTURE) ? Strings.P_ADJUST : Strings.P_CHANGE, v -> selectFocused()), backPrompt(), startPrompt());
+    }
+
+    private void generationAssetsRow(LinearLayout parent) {
+        String engine = settings.get("frame_gen_engine");
+        Widgets.Row row = listRow(parent, "fg:assets", engine.equals("lsfg") ? "Lossless.dll" : "MAKO-FG 1.24 model",
+                generationImportBusy ? "Importing and verifying…" : FrameGenerationAssets.status(getFilesDir(), engine), 92, 18);
+        row.value(rowText("Manage", Theme.SEL));
+        row.setOnClickListener(v -> { if (!generationImportBusy) manageGenerationAssets(engine); });
+        row.setOnFocusChangeListener((v, has) -> { if (has) generationAssetsDetail(engine); });
+        row.dimmed(generationImportBusy);
+    }
+    private void generationAssetsDetail(String engine) {
+        if (detailTitle == null) return;
+        detailId = "";
+        detailTitle.setText(engine.equals("lsfg") ? "Your Lossless.dll" : "MAKO model files");
+        detailText.setText(engine.equals("lsfg")
+                ? "Import Lossless.dll from your own installed copy of Lossless Scaling. The app reads shader resources from it; it does not run Windows code. "
+                        + "The DLL stays in this app's private storage. The runtime checks shader compatibility when the game starts."
+                : "Import the MAKO-FG 1.24 folder containing LICENSE and four model files. Every file is checked against its pinned SHA-256. "
+                        + "This experimental engine combines Bloodframe's motion estimator with MAKO's original learned blend; it is not the official MAKO runtime.");
+        detailDiagram.setVisibility(View.GONE);
+        detailFacts.removeAllViews();
+        fact("Files", FrameGenerationAssets.status(getFilesDir(), engine));
+        if (engine.equals("mako")) fact("Model author", FrameGenerationAssets.MAKO_ATTRIBUTION);
+        detailConstraint.setText(engine.equals("mako") ? FrameGenerationAssets.MAKO_LICENSE
+                : "Only import a DLL from a copy you own. No DLL is included in the app.");
+        detailConstraint.setVisibility(View.VISIBLE);
+        detailNote.setVisibility(View.VISIBLE);
+    }
+    private void manageGenerationAssets(String engine) {
+        if (generationImportBusy) return;
+        String title = engine.equals("lsfg") ? "Lossless Scaling files" : "MAKO model files";
+        String body = FrameGenerationAssets.status(getFilesDir(), engine) + ". "
+                + (engine.equals("lsfg") ? "Choose the DLL from your own installed copy of Lossless Scaling."
+                        : FrameGenerationAssets.MAKO_ATTRIBUTION + ". " + FrameGenerationAssets.MAKO_LICENSE + ". Select the downloaded model folder with its original LICENSE.");
+        Object[] pick = new Object[]{"fg:pick", engine.equals("lsfg") ? "Import Lossless.dll" : "Import model folder",
+                "Copy and verify files in private app storage", false, (Runnable) () -> { back(); pickGenerationAssets(engine); }};
+        if (engine.equals("lsfg") ? FrameGenerationAssets.dll(getFilesDir()).exists() : FrameGenerationAssets.model(getFilesDir()).exists())
+            openChoice("data", "Frame generation", title, body, pick,
+                    new Object[]{"fg:remove", "Remove imported files", "The engine will need another import before starting", true,
+                            (Runnable) () -> { back(); removeGenerationAssets(engine); }});
+        else openChoice("data", "Frame generation", title, body, pick);
+    }
+    private void pickGenerationAssets(String engine) {
+        if (generationImportBusy || !needGameClosed("Importing frame-generation files", () -> pickGenerationAssets(engine))) return;
+        Intent intent = engine.equals("mako") ? new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                : new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivityForResult(intent, engine.equals("mako") ? REQ_MAKO_MODEL : REQ_LSFG_DLL); }
+        catch (ActivityNotFoundException missing) { showNote(Strings.PICKER_MISSING); }
+    }
+    private void importGenerationAssets(String engine, Uri uri) {
+        if (generationImportBusy || !needGameClosed("Importing frame-generation files", () -> importGenerationAssets(engine, uri))) return;
+        generationImportBusy = true;
+        render();
+        worker.execute(() -> {
+            String failure = null;
+            try (GameLock.Hold held = GameLock.hold(getFilesDir())) {
+                held.requireFree();
+                FrameGenerationAssetImport.install(this, engine, uri);
+            } catch (IOException | RuntimeException failed) { failure = failed.getMessage() == null ? failed.toString() : failed.getMessage(); }
+            String result = failure;
+            main.post(() -> {
+                generationImportBusy = false;
+                if (isDestroyed()) return;
+                render();
+                if (statusChip != null) statusChip.set(result == null ? Widgets.Chip.OK : Widgets.Chip.WARN,
+                        result == null ? (engine.equals("lsfg") ? "DLL imported · shader compatibility checked at start" : "MAKO 1.24 model verified") : "Import failed: " + result);
+            });
+        });
+    }
+    private void removeGenerationAssets(String engine) {
+        if (generationImportBusy || !needGameClosed("Removing frame-generation files", () -> removeGenerationAssets(engine))) return;
+        try (GameLock.Hold held = GameLock.hold(getFilesDir())) {
+            held.requireFree(); FrameGenerationAssets.remove(getFilesDir(), engine);
+        } catch (IOException | RuntimeException failed) { showNote("Could not remove model files: " + failed.getMessage()); return; }
+        render();
     }
 
     private void controls() {
@@ -1456,8 +1550,8 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     /** One option row: a ‹ value › selector, or the sharpness slider bound to the current upscaler's value. */
     private void settingRow(LinearLayout parent, String key) {
         String labelKey = key.equals("sharpness") ? "sharpness_fsr" : key;
-        // At most five Performance rows: one frame policy, its adaptive-only target, and three tuning options.
-        boolean performance = Settings.option(labelKey).tab.equals(Settings.PERFORMANCE);
+        // Compact Performance rows keep the target and engine together. Model controls live on their own tab.
+        boolean performance = screen == Screen.GRAPHICS && tab.equals(Settings.PERFORMANCE);
         float gap = performance ? 6 : 18;
         Widgets.Row row = listRow(parent, "opt:" + key, Strings.optionLabel(labelKey), Strings.optionHint(labelKey), performance ? 72 : 92, gap);
         row.setFocusableInTouchMode(true);   // a tap selects the row (and shows its detail); the arrows change it
@@ -1483,11 +1577,10 @@ public final class SetupActivity extends Activity implements SetupService.Listen
     /** A setting changed: store it, rewrite settings.env, and update the visible rows, cards and detail in place. */
     private void changed() {
         SettingsStore.save(this, settings);
-        // Entering/leaving Adaptive adds/removes its target. render() retains the selected profile row by tag.
-        if (screen == Screen.GRAPHICS && tab.equals(Settings.PERFORMANCE)
-                && settingRows.containsKey("frame_gen_target") != settings.adaptiveFrameGeneration()) {
-            render();
-            return;
+        // Changing profile or engine changes only the applicable controls. render retains focus by stable tags.
+        if (screen == Screen.GRAPHICS && (tab.equals(Settings.PERFORMANCE) || tab.equals(Settings.GENERATION))) {
+            List<String> expected = Arrays.asList(tab.equals(Settings.PERFORMANCE) ? settings.performanceKeys() : settings.generationKeys());
+            if (!new ArrayList<>(settingRows.keySet()).equals(expected)) { render(); return; }
         }
         refreshSettings();
     }
@@ -1511,16 +1604,19 @@ public final class SetupActivity extends Activity implements SetupService.Listen
             if (key.equals("frame_output")) {
                 ((Widgets.Selector) value).set(Strings.frameOutputName(settings), 0, option.index(settings.get(key)));
                 row.hint.setText(Strings.frameOutputHint(settings));
+            } else if (key.equals("frame_gen_engine")) {
+                row.hint.setText(settings.multiFrameGeneration() ? "Used by this output profile · configure in Generation"
+                        : "Retained for 2×, 3×, 4× and Adaptive output");
             } else if (key.equals("latency")) {
                 row.dimmed(settings.latencyLocked());
                 row.hint.setText(settings.latencyLocked() ? Strings.latencyConstraint(settings) : Strings.optionHint(key));
             } else if (key.equals("frame_gen_target")) {
                 row.hint.setText(Strings.optionHint(key));
             } else if (key.equals("native_hud") || key.equals("console_mode")) {
-                row.dimmed(settings.qcomFrameGeneration());
-                if (settings.qcomFrameGeneration()) {
+                row.dimmed(settings.multiFrameGeneration());
+                if (settings.multiFrameGeneration()) {
                     ((Widgets.Selector) value).set(key.equals("native_hud") ? "On" : "Handheld", 0, 0);
-                    row.hint.setText("Set by Thor frame generation · your choice is retained");
+                    row.hint.setText("Set by frame generation · your choice is retained");
                 } else row.hint.setText(Strings.optionHint(key));
             } else if (key.equals("gpu_feed")) {
                 row.dimmed(settings.frameGenerationEnabled());
@@ -1625,16 +1721,28 @@ public final class SetupActivity extends Activity implements SetupService.Listen
                             : settings.get("frame_rate").equals("unlimited") ? "up to 120 real fps" : settings.get("frame_rate") + " real fps");
                     if (settings.frameGenerationEnabled()) constraint = "Target includes real + generated frames. Actual output can be lower.";
                     break;
+                case "frame_gen_engine":
+                    fact("Selected output", Strings.frameOutputName(settings));
+                    fact("Model files", FrameGenerationAssets.status(getFilesDir(), value));
+                    if (value.equals("mako")) constraint = FrameGenerationAssets.MAKO_ATTRIBUTION + " · CC BY-NC 4.0. Experimental Bloodframe runtime.";
+                    else if (!settings.multiFrameGeneration()) constraint = "Inactive with Native and Original 2×. Choose a generated Frame output in Performance.";
+                    break;
+                case "lsfg_quality": case "lsfg_flow": case "lsfg_precision":
+                case "mako_quality": case "mako_flow": case "mako_precision":
+                    fact("Engine", Strings.valueName("frame_gen_engine", settings.get("frame_gen_engine")));
+                    fact("Selected output", Strings.frameOutputName(settings));
+                    if (!settings.multiFrameGeneration()) constraint = "Stored for your next generated output profile.";
+                    break;
                 case "frame_rate":
                     fact(Strings.WORKS_WITH, value.equals("30") ? "Fixed frame generation" : value.equals("60") ? "Native or Adaptive Thor" : "Frame generation off");
                     break;
                 case "frame_gen":
                     fact(Strings.ADDED_LATENCY, Strings.addedLatency(key, value));
-                    fact(Strings.WORKS_WITH, settings.qcomFrameGeneration() ? "AYN Thor · experimental" : "on".equals(value) ? "30 fps game · 60 Hz display" : "Every game frame rate");
+                    fact(Strings.WORKS_WITH, settings.multiFrameGeneration() ? "AYN Thor · experimental" : "on".equals(value) ? "30 fps game · 60 Hz display" : "Every game frame rate");
                     if (settings.frameGenerationEnabled()) fact("Output target", settings.generatedOutputHz() + " fps (up to display rate)");
                     break;
                 case "frame_gen_target":
-                    fact(Strings.WORKS_WITH, "Adaptive Thor only");
+                    fact(Strings.WORKS_WITH, "Adaptive with the selected engine");
                     if (!settings.adaptiveFrameGeneration()) constraint = "Stored for the next Adaptive session";
                     break;
                 case "gpu_feed":
@@ -1650,11 +1758,11 @@ public final class SetupActivity extends Activity implements SetupService.Listen
                     if (settings.sharpnessKey() == null) constraint = Strings.NEEDS_UPSCALER;
                     break;
                 case "console_mode":
-                    fact(Strings.GAME_RESOLUTION, !settings.qcomFrameGeneration() && value.equals("docked") ? "up to 1920 × 1080" : "up to 1280 × 720");
-                    if (settings.qcomFrameGeneration()) constraint = "Handheld is required for Thor frame generation";
+                    fact(Strings.GAME_RESOLUTION, !settings.multiFrameGeneration() && value.equals("docked") ? "up to 1920 × 1080" : "up to 1280 × 720");
+                    if (settings.multiFrameGeneration()) constraint = "Handheld is required for generated profiles";
                     break;
                 case "native_hud":
-                    if (settings.qcomFrameGeneration()) constraint = "On for Thor frame generation · your choice is retained";
+                    if (settings.multiFrameGeneration()) constraint = "On for generated profiles · your choice is retained";
                     else if (settings.get("console_mode").equals("docked") && value.equals("on")) constraint = "Docked mode uses the game's HUD";
                     break;
                 case "overlay": case "overlay_pos": {
@@ -2947,6 +3055,10 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         super.onActivityResult(request, code, data);
         if (request == UpdateInstaller.REQUEST_SOURCES) { if (updater != null) updater.permissionReturned(); return; }
         if (code != RESULT_OK || data == null) return;
+        if (request == REQ_LSFG_DLL || request == REQ_MAKO_MODEL) {
+            if (data.getData() != null) importGenerationAssets(request == REQ_LSFG_DLL ? "lsfg" : "mako", data.getData());
+            return;
+        }
         if (request == REQ_DRIVER) { if (data.getData() != null) installDriver(data.getData()); return; }
         if (request == REQ_EXPORT) { if (data.getData() != null) writeExport(data.getData()); return; }
         if (request == REQ_IMPORT_ZIP || request == REQ_IMPORT_TREE) { if (data.getData() != null) stageImport(data.getData(), request == REQ_IMPORT_TREE); return; }

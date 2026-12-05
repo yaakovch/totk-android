@@ -76,7 +76,7 @@ final class Strings {
     }
 
     // Graphics
-    static final String TAB_PERFORMANCE = "Performance", TAB_PICTURE = "Picture", TAB_SCREEN = "Screen";
+    static final String TAB_PERFORMANCE = "Performance", TAB_PICTURE = "Picture", TAB_SCREEN = "Screen", TAB_GENERATION = "Generation";
     static final String IN_USE = "IN USE";
     static final String RECOMMENDED = "Recommended for this device";
     static final String UNTESTED_DEFAULT = "Default for untested devices: the lightest preset";
@@ -150,6 +150,10 @@ final class Strings {
             case "frame_rate": return "Game frame rate";
             case "frame_gen": return "Frame generation";
             case "frame_gen_target": return "Adaptive output target";
+            case "frame_gen_engine": return "Generation engine";
+            case "lsfg_quality": case "mako_quality": return "Generation quality";
+            case "lsfg_flow": case "mako_flow": return "Motion analysis scale";
+            case "lsfg_precision": case "mako_precision": return "Compute precision";
             case "render_res": return "Render resolution";
             case "latency": return "Latency";
             case "gpu_feed": return "Keep the GPU busy";
@@ -176,6 +180,11 @@ final class Strings {
             case "frame_rate": return "Unlimited varies; best with a high-refresh screen, but may run hotter and use more battery.";
             case "frame_gen": return "Original interpolation or experimental Thor generation";
             case "frame_gen_target": return "Real + generated frames · 30–120 fps · adjust by one";
+            case "frame_gen_engine": return "Configure and import files in the Generation tab";
+            case "lsfg_quality": return "Performance uses a lighter LSFG model";
+            case "mako_quality": return "Performance narrows Bloodframe's motion search";
+            case "lsfg_flow": case "mako_flow": return "Lower uses less GPU time; may lose motion detail";
+            case "lsfg_precision": case "mako_precision": return "Auto prefers supported half precision";
             case "render_res": return "Size of the 3D scene before upscaling";
             case "latency": return "Responsive · Balanced · Smoothest";
             case "gpu_feed": return "Feeds work earlier · more power and heat";
@@ -211,9 +220,22 @@ final class Strings {
             case "frame_gen": return "1× turns generation off. Original 2× keeps the existing 30 → 60 interpolation. "
                     + "Thor 2×, 3× and 4× aim for 60, 90 and 120 output fps with a 30 fps game cap. "
                     + "Adaptive lets the game run up to 60 fps and fills available display slots toward your target. "
-                    + "Thor modes are experimental, use Qualcomm prediction, and require an AYN Thor with a compatible driver. "
+                    + "Choose Qualcomm, Lossless Scaling or experimental MAKO in Generation engine. "
                     + "They request 120 Hz, use Handheld and Native HUD, and skip generated frames when the GPU or scene cannot support them. "
                     + "Targets are ceilings, not guaranteed delivered rates. 90 fps is uneven on a 120 Hz panel.";
+            case "frame_gen_engine": return "Choose the generator used by 2×, 3×, 4× and Adaptive. Qualcomm predicts later pictures; "
+                    + "Lossless Scaling and MAKO interpolate between real pictures. Native profiles keep generation off, and Original 2× keeps its camera-based engine. "
+                    + "Your choice is retained when it is inactive.";
+            case "lsfg_quality": return "Performance selects LSFG's lighter model. Quality uses the full model and costs more GPU time. "
+                    + "A slower model can reduce both the real and generated frame rates. Changes apply when the game restarts.";
+            case "mako_quality": return "Performance uses a narrower motion search with less refinement. Quality spends more GPU time on motion estimation. "
+                    + "These are Bloodframe's modes, not the unpublished official MAKO quality modes.";
+            case "lsfg_flow": case "mako_flow": return "Scale of the scene used for motion analysis: 25%, 50%, 75% or 100% in each dimension. "
+                    + "The generated picture keeps the selected scene resolution. Lower scales cost less GPU time but can miss small objects and fast movement.";
+            case "lsfg_precision": return "Auto prefers the DLL's native FP16 shaders when the GPU supports them, then FP32. "
+                    + "FP32 requests full precision. Older DLLs may need DXBC translation. The runtime reports the shader set it actually selected.";
+            case "mako_precision": return "Auto uses FP16 for motion analysis when the GPU supports it, otherwise FP32. "
+                    + "FP32 requests full precision for analysis. MAKO's released learned blend always uses FP32.";
             case "frame_gen_target": return "Choose any whole-number target from 30 to 120 fps for Adaptive. Real and generated frames share this ceiling. "
                     + "Targets that do not divide the display refresh evenly have uneven cadence. The actual display and GPU can limit output. "
                     + "The game can run up to 60 real fps; this target includes generated frames. Your choice is remembered when you leave Adaptive.";
@@ -280,6 +302,10 @@ final class Strings {
                     default: return "1× / Off";
                 }
             case "frame_gen_target": return value + " fps";
+            case "frame_gen_engine": return value.equals("lsfg") ? "Lossless Scaling" : value.equals("mako") ? "MAKO · experimental" : "Qualcomm";
+            case "lsfg_quality": case "mako_quality": return value.equals("quality") ? "Quality" : "Performance";
+            case "lsfg_flow": case "mako_flow": return Math.round(Float.parseFloat(value) * 100) + " %";
+            case "lsfg_precision": case "mako_precision": return value.equals("fp32") ? "FP32" : "Auto · prefer FP16";
             case "gpu_feed": return value.equals("on") ? "On" : "Off";
             case "render_res": return value.equals("game") ? "Game default" : value.replace("x", " × ");
             case "upscaler": return upscalerName(value);
@@ -295,8 +321,9 @@ final class Strings {
     }
     /** The adaptive value always names the requested output, never the game's lower source cap. */
     static String frameOutputName(Settings settings) {
-        return settings.adaptiveFrameGeneration() ? "Adaptive → " + settings.generatedOutputHz() + " fps"
-                : valueName("frame_output", settings.get("frame_output"));
+        if (settings.adaptiveFrameGeneration()) return "Adaptive → " + settings.generatedOutputHz() + " fps";
+        if (settings.multiFrameGeneration()) return settings.generatedOutputHz() + " fps · " + (settings.generatedOutputHz() / 30) + "×";
+        return valueName("frame_output", settings.get("frame_output"));
     }
     static String gameFrameRate(Settings settings) {
         if (!settings.frameGenerationEnabled()) return valueName("frame_rate", settings.get("frame_rate"));
@@ -318,8 +345,8 @@ final class Strings {
     /** Selected-mode explanation stays short enough for the controller-friendly detail panel. */
     static String frameGenerationText(Settings settings) {
         if (!settings.frameGenerationEnabled()) return "Shows the game's real frames only. Original 2× retains the existing "
-                + "30 → 60 interpolation. Thor modes add experimental 2×, 3×, 4× and Adaptive generation.";
-        if (!settings.qcomFrameGeneration()) return "The original 30 → 60 interpolation adds one picture between real frames. "
+                + "30 → 60 interpolation. Generated profiles add 2×, 3×, 4× and Adaptive with your selected engine.";
+        if (!settings.multiFrameGeneration()) return "The original 30 → 60 interpolation adds one picture between real frames. "
                 + "Uses 60 Hz timing. The default presentation lead adds about 50 ms of image latency.";
         String rate = settings.adaptiveFrameGeneration()
                 ? "Lets the game run up to " + Math.min(60, settings.generatedOutputHz()) + " real fps, then adds generated frames toward " + settings.generatedOutputHz() + " total fps. "
@@ -327,7 +354,11 @@ final class Strings {
                     + (settings.generatedOutputHz() == 90 ? "90 fps is uneven at 120 Hz. " : "");
         String headroom = settings.get("frame_gen").equals("qcom4x")
                 ? "4× is demanding; try a lower render resolution if output drops. " : "";
-        return rate + headroom + "Thor generation is experimental. Requests 120 Hz; uses Handheld + Native HUD. GPU and scene limits can reduce output.";
+        String engine = settings.get("frame_gen_engine");
+        String backend = engine.equals("lsfg") ? "Lossless Scaling interpolation uses your imported DLL. "
+                : engine.equals("mako") ? "Experimental MAKO uses Bloodframe motion estimation and MAKO's learned blend. "
+                : "Qualcomm predicts later pictures. ";
+        return rate + headroom + backend + "Requests 120 Hz; uses Handheld + Native HUD. GPU and scene limits can reduce output.";
     }
     static String upscalerName(String value) { return value.equals("fsr") ? "FSR 1" : value.equals("sgsr") ? "Snapdragon GSR" : "Off"; }
     static String languageName(String code) {

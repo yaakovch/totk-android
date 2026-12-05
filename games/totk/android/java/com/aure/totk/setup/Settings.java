@@ -9,7 +9,7 @@ import java.util.Map;
  * text the runtime reads at game start (runtime/frontend_android.c, before <game>/totk.env, so a developer's totk.env
  * still wins). Plain Java without Android types so the host tests can run it (tests/test_android_settings.py). */
 final class Settings {
-    static final String PERFORMANCE = "performance", PICTURE = "picture", SCREEN = "screen", CONTROLS = "controls";
+    static final String PERFORMANCE = "performance", PICTURE = "picture", SCREEN = "screen", GENERATION = "generation", CONTROLS = "controls";
     static final String CUSTOM = "custom";
     /** Preset ids in card order; CUSTOM is computed, never applied. */
     static final String[] PRESETS = {"light", "balanced", "smooth", "60fps"};
@@ -42,6 +42,14 @@ final class Settings {
         // Keep "on" for old preferences and the unchanged Smooth preset.
         new Option("frame_gen", PERFORMANCE, "off", "off", "on", "qcom2x", "qcom3x", "qcom4x", "adaptive"),
         new Option("frame_gen_target", PERFORMANCE, "120", outputRates()),
+        // The output profile owns timing; these retained choices only select and tune its generator.
+        new Option("frame_gen_engine", GENERATION, "qcom", "qcom", "lsfg", "mako"),
+        new Option("lsfg_quality", GENERATION, "performance", "performance", "quality"),
+        new Option("lsfg_flow", GENERATION, "0.5", "0.25", "0.5", "0.75", "1.0"),
+        new Option("lsfg_precision", GENERATION, "auto", "auto", "fp32"),
+        new Option("mako_quality", GENERATION, "performance", "performance", "quality"),
+        new Option("mako_flow", GENERATION, "0.5", "0.25", "0.5", "0.75", "1.0"),
+        new Option("mako_precision", GENERATION, "auto", "auto", "fp32"),
         new Option("render_res", PERFORMANCE, "game", "game", "1280x720", "1152x648", "960x540"),
         new Option("latency", PERFORMANCE, "balanced", "responsive", "balanced", "smoothest"),
         new Option("gpu_feed", PERFORMANCE, "off", "off", "on"),
@@ -82,7 +90,7 @@ final class Settings {
         "TOTK_PACE=0", "TOTK_ASYNC_REPLAY=0"};
     /** Experimental Thor-only multi-output path. Native capability, clock, scene, GPU budget and
      * deadline checks remain authoritative; selecting a target is never a promise of delivered FPS. */
-    private static final String[] QCOM_FRAMEGEN_BLOCK = {
+    private static final String[] MULTI_FRAMEGEN_BLOCK = {
         "TOTK_FPS60=1", "TOTK_FRAMEGEN=adaptive", "TOTK_FRAMEGEN_ENGINE=qcom", "TOTK_REALTIME=1",
         "TOTK_FRAME_LAG=0", "TOTK_FPS_AUTO=0", "TOTK_UNCAPPED=0", "DM_PRESENT_HZ=120",
         "DM_PRESENT_INTERVAL=game", "TOTK_PRESENT_SLOTS=1", "TOTK_VK_PRESENT=ahb", "TOTK_ACQUIRE_SLACK=0",
@@ -136,13 +144,21 @@ final class Settings {
 
     /** The target is a control only in Adaptive. Other modes own their source and output rates together. */
     String[] performanceKeys() {
-        return adaptiveFrameGeneration()
-                ? new String[]{"frame_output", "frame_gen_target", "render_res", "latency", "gpu_feed"}
-                : new String[]{"frame_output", "render_res", "latency", "gpu_feed"};
+        if (multiFrameGeneration()) return adaptiveFrameGeneration()
+                ? new String[]{"frame_output", "frame_gen_engine", "frame_gen_target", "render_res"}
+                : new String[]{"frame_output", "frame_gen_engine", "render_res"};
+        return new String[]{"frame_output", "render_res", "latency", "gpu_feed"};
     }
 
     boolean frameGenerationEnabled() { return !"off".equals(get("frame_gen")); }
-    boolean qcomFrameGeneration() { return get("frame_gen").startsWith("qcom") || adaptiveFrameGeneration(); }
+    boolean multiFrameGeneration() { return get("frame_gen").startsWith("qcom") || adaptiveFrameGeneration(); }
+    boolean qcomFrameGeneration() { return multiFrameGeneration() && get("frame_gen_engine").equals("qcom"); }
+    boolean modelFrameGeneration() { return multiFrameGeneration() && !get("frame_gen_engine").equals("qcom"); }
+    String[] generationKeys() {
+        String engine = get("frame_gen_engine");
+        return engine.equals("qcom") ? new String[]{"frame_gen_engine"}
+                : new String[]{"frame_gen_engine", engine + "_quality", engine + "_flow", engine + "_precision"};
+    }
     boolean adaptiveFrameGeneration() { return "adaptive".equals(get("frame_gen")); }
     int frameGenerationRealCap() { return adaptiveFrameGeneration() ? 60 : 30; }
     int generatedOutputHz() {
@@ -283,10 +299,19 @@ final class Settings {
         boolean thirty = oneTickThirty();
         boolean forty = "40".equals(get("frame_rate"));
         boolean unlimited = "unlimited".equals(get("frame_rate"));
-        if (qcomFrameGeneration()) {
-            for (String setting : QCOM_FRAMEGEN_BLOCK) line(out, setting);
+        if (multiFrameGeneration()) {
+            for (String setting : MULTI_FRAMEGEN_BLOCK)
+                line(out, setting.equals("TOTK_FRAMEGEN_ENGINE=qcom")
+                        ? "TOTK_FRAMEGEN_ENGINE=" + get("frame_gen_engine") : setting);
             line(out, "TOTK_FG_OUTPUT_HZ=" + generatedOutputHz());
             line(out, "TOTK_FG_REAL_CAP_HZ=" + frameGenerationRealCap());
+            if (modelFrameGeneration()) {
+                String engine = get("frame_gen_engine");
+                String prefix = engine.equals("lsfg") ? "TOTK_LSFG_" : "TOTK_MAKO_";
+                line(out, prefix + "PERF=" + (get(engine + "_quality").equals("performance") ? "1" : "0"));
+                line(out, prefix + "FLOW=" + get(engine + "_flow"));
+                line(out, prefix + "FP16=" + (get(engine + "_precision").equals("auto") ? "1" : "0"));
+            }
         } else if (framegen) for (String setting : FRAMEGEN_BLOCK) line(out, setting);
         else {
             boolean sixty = "60".equals(get("frame_rate"));
@@ -335,10 +360,10 @@ final class Settings {
             case "low": line(out, "TOTK_SHADOW_RES=256"); break;
             default: break;
         }
-        // QCOM needs the proven native HUD composition in handheld mode. Do not overwrite saved screen choices:
+        // Generated profiles keep native HUD composition in handheld mode. Do not overwrite saved screen choices:
         // leaving this experiment restores them, including when restoring another tab's defaults.
-        line(out, "TOTK_OPERATION_MODE=" + (qcomFrameGeneration() ? "handheld" : get("console_mode")));
-        line(out, "TOTK_NATIVE_UI=" + (qcomFrameGeneration() || get("native_hud").equals("on") ? "1" : "0"));
+        line(out, "TOTK_OPERATION_MODE=" + (multiFrameGeneration() ? "handheld" : get("console_mode")));
+        line(out, "TOTK_NATIVE_UI=" + (multiFrameGeneration() || get("native_hud").equals("on") ? "1" : "0"));
         line(out, "TOTK_OVERLAY=" + get("overlay"));
         line(out, "TOTK_OVERLAY_POS=" + get("overlay_pos"));
         line(out, "TOTK_COMPANION=" + (get("second_screen").equals("on") ? "1" : "0"));

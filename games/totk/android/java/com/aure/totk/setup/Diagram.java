@@ -32,6 +32,8 @@ final class Diagram extends View {
             case "frame_rate": case "frame_gen": return 150;
             case "latency": case "audio_latency": case "aa": return 200;
             case "game_language": return 170;
+            case "frame_gen_engine": case "lsfg_quality": case "mako_quality":
+            case "lsfg_flow": case "mako_flow": case "lsfg_precision": case "mako_precision":
             case "gpu_feed": case "rumble": case "motion": case "frame_gen_target": case "frame_output": return 0;   // text and facts only
             default: return 300;
         }
@@ -43,7 +45,7 @@ final class Diagram extends View {
     }
     private String value(String name) {
         if (settings == null) return "";
-        if (settings.qcomFrameGeneration()) {
+        if (settings.multiFrameGeneration()) {
             if (name.equals("native_hud")) return "on";
             if (name.equals("console_mode")) return "handheld";
         }

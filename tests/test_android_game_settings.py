@@ -107,6 +107,29 @@ public final class GameSettingsProbe {
                 settings.set("frame_output", "qcom4x");
                 check(GameSettings.current().matches(settings.env("en-US", null)), "reverting effective settings still demanded restart");
                 check(!GameSettings.current().matches(settings.env("ja-JP", null)), "language change falsely claimed active");
+                settings.set("lsfg_quality", "quality");
+                check(GameSettings.current().matches(settings.env("en-US", null)), "inactive engine tuning demanded restart");
+                settings.set("frame_gen_engine", "lsfg");
+                check(!GameSettings.current().matches(settings.env("en-US", null)), "new engine falsely claimed active");
+                settings.set("frame_gen_engine", "qcom");
+                check(GameSettings.current().matches(settings.env("en-US", null)), "reverting engine falsely demanded restart");
+                break;
+            }
+            case "model-effective": {
+                Settings settings = new Settings(Map.of("frame_gen", "adaptive", "frame_gen_engine", "lsfg"), "QCS8550");
+                write(dir, settings.env("en-US", null)); GameSettings.started(dir, GameSettings.capture(dir, pid));
+                settings.set("mako_flow", "0.25");
+                check(GameSettings.current().matches(settings.env("en-US", null)), "inactive MAKO tuning demanded restart");
+                settings.set("lsfg_flow", "0.25");
+                check(!GameSettings.current().matches(settings.env("en-US", null)), "flow change falsely claimed active");
+                settings.set("lsfg_flow", "0.5"); settings.set("lsfg_precision", "fp32");
+                check(!GameSettings.current().matches(settings.env("en-US", null)), "precision change falsely claimed active");
+                settings.set("lsfg_precision", "auto"); settings.set("lsfg_quality", "quality");
+                check(!GameSettings.current().matches(settings.env("en-US", null)), "model change falsely claimed active");
+                settings.set("lsfg_quality", "performance");
+                check(GameSettings.current().matches(settings.env("en-US", null)), "restoring model tuning demanded restart");
+                settings.set("frame_gen_engine", "mako");
+                check(!GameSettings.current().matches(settings.env("en-US", null)), "MAKO reused LSFG session");
                 break;
             }
             case "server": {
@@ -178,6 +201,7 @@ class GameSettingsTests(unittest.TestCase):
 
     def test_effective_profile_changes_require_restart_but_inactive_choices_do_not(self):
         self.probe('effective')
+        self.probe('model-effective')
 
     def test_another_process_cannot_restore_a_session_from_the_shared_snapshot(self):
         case = tempfile.mkdtemp(prefix='case-', dir=self.work)
