@@ -100,6 +100,15 @@ API int totk_mako_record(int32_t context, VkCommandBuffer commands, float phase,
         VkQueryPool timestamps, char error[256]) {
     return totk_mako_record_batch(context, commands, &phase, 1, timestamps, error);
 }
+API int totk_mako_record_phase(int32_t context, VkCommandBuffer commands, uint32_t output,
+        float phase, VkQueryPool timestamps, char error[256]) {
+    try { contexts.at(context)->recordPhase(commands, output, phase, timestamps); return 1; }
+    catch (const std::exception& e) { return fail(error, e); }
+}
+API int totk_mako_abandon(int32_t context, char error[256]) {
+    try { contexts.at(context)->abandon(); return 1; }
+    catch (const std::exception& e) { return fail(error, e); }
+}
 API int totk_mako_precision(int32_t context) {
     auto it = contexts.find(context);
     return it == contexts.end() ? -1 : int(it->second->halfPrecision());

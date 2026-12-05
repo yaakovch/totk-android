@@ -13,5 +13,11 @@ int vk_fg_neural_interpolate(unsigned previous,unsigned current,unsigned output,
 /* The exact final submit covers model writes AND every downstream output read. */
 void vk_fg_neural_submitted(unsigned output,uint64_t ticket);
 int vk_fg_neural_complete(unsigned output);
+/* Metadata for actual per-child GPU accounting; query after successful record.
+ * The MAKO pair's first recorded child includes analysis, later children reuse it. */
+int vk_fg_neural_analysis_fresh(unsigned output);
+/* Idempotent recorder-owner lease closure after all sibling attempts. Output
+ * readers remain independently pinned until their exact final submit retires. */
+void vk_fg_neural_pair_end(void);
 void vk_fg_neural_tick(int scene);
 void vk_fg_neural_stats(void);

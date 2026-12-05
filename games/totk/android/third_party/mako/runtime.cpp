@@ -70,6 +70,9 @@ struct Runtime::Impl {
     VkDescriptorPool descriptors{};
     VkSampler sampler{};
     bool overlayMask = true, half = false, initialized = false;
+    bool analysisReady = false, abandoned = false;
+    uint32_t phaseOutputs = 0;
+    float lastPhase = -1;
     uint32_t first = 0; // finest level in use
     std::array<Frame, 2> inputs{};
     std::array<Frame, 3> outputs{};
@@ -336,6 +339,7 @@ Runtime::~Runtime() = default;
 bool Runtime::halfPrecision() const { return impl->half; }
 void Runtime::rebind(std::array<Frame, 2> inputs) {
     auto& r = *impl;
+    if (r.abandoned) throw std::runtime_error("MAKO: abandoned recording requires context retirement");
     if (!inputs[0].image || !inputs[0].view || !inputs[1].image || !inputs[1].view ||
         inputs[0].image == inputs[1].image)
         throw std::runtime_error("MAKO requires two distinct source snapshots");
@@ -344,6 +348,7 @@ void Runtime::rebind(std::array<Frame, 2> inputs) {
             throw std::runtime_error("MAKO source must not alias an output");
     // The caller must retire all command buffers and output readers before rebinding descriptors.
     r.inputs = inputs;
+    r.analysisReady = false; r.phaseOutputs = 0; r.lastPhase = -1;
     for (uint32_t current = 0; current < 2; ++current) {
         const uint32_t previous = 1 - current;
         r.writeImage(r.lumaSets[r.first][current], 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, inputs[current].view);
@@ -359,6 +364,7 @@ void Runtime::rebind(std::array<Frame, 2> inputs) {
 }
 void Runtime::recordPair(VkCommandBuffer cmd, std::span<const float> times, VkQueryPool queries) {
     auto& r = *impl;
+    if (r.abandoned) throw std::runtime_error("MAKO: abandoned recording requires context retirement");
     if (!cmd || times.empty() || times.size() > r.outputCount)
         throw std::runtime_error("MAKO: invalid command buffer or output count");
     float last = -1;
@@ -367,8 +373,25 @@ void Runtime::recordPair(VkCommandBuffer cmd, std::span<const float> times, VkQu
             throw std::runtime_error("MAKO: phases must be finite, increasing and in [0,1]");
         last = time;
     }
+    record(cmd, times, 0, true, queries);
+    r.phaseOutputs = (1u << times.size()) - 1; r.lastPhase = times.back();
+}
+void Runtime::recordPhase(VkCommandBuffer cmd, uint32_t output, float phase, VkQueryPool queries) {
+    auto& r = *impl;
+    if (r.abandoned) throw std::runtime_error("MAKO: abandoned recording requires context retirement");
+    if (!cmd || output >= r.outputCount || (r.phaseOutputs & (1u << output)))
+        throw std::runtime_error("MAKO: invalid or already recorded phase output");
+    if (!std::isfinite(phase) || phase < 0 || phase > 1 || phase <= r.lastPhase)
+        throw std::runtime_error("MAKO: phases must be finite, increasing and in [0,1]");
+    record(cmd, std::span(&phase, 1), output, !r.analysisReady, queries);
+    r.phaseOutputs |= 1u << output; r.lastPhase = phase;
+}
+void Runtime::abandon() { impl->abandoned = true; }
+void Runtime::record(VkCommandBuffer cmd, std::span<const float> times,
+        uint32_t firstOutput, bool analysis, VkQueryPool queries) {
+    auto& r = *impl;
     // All validation precedes recording. The host owns/resets these two timestamps and its
-    // covering fence. Query 0 includes every internal transition, pyramid and synthesis pass.
+    // covering fence. Each child's timestamps include exactly its own GPU work.
     if (queries) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 0);
     auto transition = [&](VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout,
                           VkAccessFlags src, VkAccessFlags dst, VkPipelineStageFlags srcStage,
@@ -398,10 +421,13 @@ void Runtime::recordPair(VkCommandBuffer cmd, std::span<const float> times, VkQu
         transition(r.outputs[output].image, r.initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
             VK_IMAGE_LAYOUT_GENERAL, r.initialized ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : 0,
             VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    // Contexts belong to immutable source tickets, so endpoints may be rebound after retirement.
-    // Build both pyramids for the actual pair; never trust a previous context's temporal history.
-    r.recordAnalysis(cmd, 0, false);
-    r.recordAnalysis(cmd, 1, true);
+    // A pair lease pins these resources across separately submitted siblings.
+    // Queue-order barriers protect the guide from the preceding phase's reads.
+    r.sync(cmd);
+    if (analysis) {
+        r.recordAnalysis(cmd, 0, false);
+        r.recordAnalysis(cmd, 1, true);
+    }
     for (size_t i = 0; i < times.size(); ++i) {
         OwnParams own = r.params(); own.mode = 0; own.time = times[i];
         r.dispatchOwn(cmd, r.guidePipeline, r.guideSet, own, r.gw, r.gh);
@@ -409,7 +435,7 @@ void Runtime::recordPair(VkCommandBuffer cmd, std::span<const float> times, VkQu
             int32_t(r.gw), int32_t(r.gh), int32_t(r.width), int32_t(r.height), times[i]};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r.blend);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r.blendLayout, 0, 1,
-            &r.blendSets[0][1][i], 0, nullptr);
+            &r.blendSets[0][1][firstOutput + i], 0, nullptr);
         vkCmdPushConstants(cmd, r.blendLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
         vkCmdDispatch(cmd, (r.width + 7) / 8, (r.height + 7) / 8, 1);
         // The next phase overwrites guidance only after this phase has consumed it.
@@ -420,10 +446,11 @@ void Runtime::recordPair(VkCommandBuffer cmd, std::span<const float> times, VkQu
             VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     for (size_t i = 0; i < times.size(); ++i)
-        transition(r.outputs[i].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+        transition(r.outputs[firstOutput + i].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     if (queries) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1);
     r.initialized = true;
+    r.analysisReady = true;
 }
 } // namespace Bloodframe::Mako

@@ -31,8 +31,17 @@ public:
     // Allocations, descriptor updates, submits and waits are never performed here.
     // If this recording is abandoned, destroy the context after all prior work retires.
     void recordPair(VkCommandBuffer commands, std::span<const float> phases, VkQueryPool queries);
+    // One immutable source pair, separate ordered child submissions. The first
+    // phase computes motion; later phases reuse it. Rebind starts a new pair,
+    // even when its VkImage handles are unchanged. Each output is written once.
+    void recordPhase(VkCommandBuffer commands, uint32_t output, float phase, VkQueryPool queries);
+    // The caller discarded a recorded command buffer. Its speculative layouts
+    // are no longer reusable; this context must be retired after prior readers.
+    void abandon();
     [[nodiscard]] bool halfPrecision() const;
 private:
+    void record(VkCommandBuffer commands, std::span<const float> phases,
+        uint32_t firstOutput, bool analysis, VkQueryPool queries);
     struct Impl;
     std::unique_ptr<Impl> impl;
 };

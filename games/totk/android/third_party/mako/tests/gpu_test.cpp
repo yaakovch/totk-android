@@ -1,6 +1,7 @@
 // Portable GPU verification of released blend execution and independent guidance.
 #include "runtime.hpp"
 #include "api.h"
+#include "pair_lease.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -11,6 +12,20 @@
 
 using namespace Bloodframe::Mako;
 void require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
+static PFN_vkCmdDispatch observedDispatch;
+static unsigned observedDispatches;
+static VKAPI_ATTR void VKAPI_CALL countDispatch(VkCommandBuffer cmd,uint32_t x,uint32_t y,uint32_t z) {
+    ++observedDispatches; observedDispatch(cmd,x,y,z);
+}
+struct DispatchCount {
+    PFN_vkCmdDispatch saved;
+    DispatchCount():saved(vkCmdDispatch) {
+        require(!observedDispatch,"nested dispatch observer");
+        observedDispatch=saved; observedDispatches=0; vkCmdDispatch=countDispatch;
+    }
+    ~DispatchCount(){vkCmdDispatch=saved;observedDispatch=nullptr;}
+    unsigned count()const{return observedDispatches;}
+};
 struct Gpu {
     VkInstance instance{};VkPhysicalDevice physical{};VkDevice device{};VkQueue queue{};uint32_t family{};bool halfEnabled=false;
     Gpu() {
@@ -46,6 +61,7 @@ struct Gpu {
 // The test host, like the game renderer, owns every command, submission and fence.
 struct Recorder {
     Gpu& gpu; VkCommandPool pool{}; VkCommandBuffer command{}; VkFence fence{}; VkQueryPool queries{};
+    bool pending=false;
     Recorder(Gpu& g):gpu(g) {
         VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pc.queueFamilyIndex=g.family; pc.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -57,17 +73,38 @@ struct Recorder {
         VkQueryPoolCreateInfo qc{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};qc.queryType=VK_QUERY_TYPE_TIMESTAMP;qc.queryCount=2;
         check(vkCreateQueryPool(g.device,&qc,nullptr,&queries),"host query pool");
     }
-    ~Recorder(){vkDestroyQueryPool(gpu.device,queries,nullptr);vkDestroyFence(gpu.device,fence,nullptr);vkDestroyCommandPool(gpu.device,pool,nullptr);}
-    void execute(const std::function<void(VkCommandBuffer)>& record) {
+    ~Recorder(){if(pending)vkWaitForFences(gpu.device,1,&fence,VK_TRUE,5000000000ull);vkDestroyQueryPool(gpu.device,queries,nullptr);vkDestroyFence(gpu.device,fence,nullptr);vkDestroyCommandPool(gpu.device,pool,nullptr);}
+    void begin() {
         check(vkResetCommandBuffer(command,0),"host reset");
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(vkBeginCommandBuffer(command,&begin),"host begin");
-        vkCmdResetQueryPool(command,queries,0,2);record(command);
+        vkCmdResetQueryPool(command,queries,0,2);
+    }
+    void submit() {
         check(vkEndCommandBuffer(command),"host end");check(vkResetFences(gpu.device,1,&fence),"host reset fence");
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;
         check(vkQueueSubmit(gpu.queue,1,&submit,fence),"host submit");
-        check(vkWaitForFences(gpu.device,1,&fence,VK_TRUE,5000000000ull),"host completion");
+        pending=true;
     }
+    void wait() {
+        check(vkWaitForFences(gpu.device,1,&fence,VK_TRUE,5000000000ull),"host completion");
+        pending=false;
+    }
+    void execute(const std::function<void(VkCommandBuffer)>& record) {
+        begin();record(command);submit();wait();
+    }
+};
+struct ReaderGate {
+    Gpu& gpu; VkEvent event{};
+    ReaderGate(Gpu& g):gpu(g) {
+        VkEventCreateInfo ci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+        check(vkCreateEvent(gpu.device,&ci,nullptr,&event),"reader gate event");
+    }
+    ~ReaderGate(){vkSetEvent(gpu.device,event);vkDeviceWaitIdle(gpu.device);vkDestroyEvent(gpu.device,event,nullptr);}
+    void hold(VkCommandBuffer cmd) {
+        vkCmdWaitEvents(cmd,1,&event,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,nullptr,0,nullptr,0,nullptr);
+    }
+    void release(){check(vkSetEvent(gpu.device,event),"release final reader");}
 };
 struct TestImage {
     Gpu& gpu;VkImage image{};VkDeviceMemory memory{};VkImageView view{};bool initialized=false;
@@ -144,16 +181,17 @@ int main(int argc,char** argv) {
                 image.transition(cmd,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);image.initialized=true;
             }
         };
-        auto after=[&](VkCommandBuffer cmd) {
-            for(int i=0;i<3;++i) {
-                out[i]->transition(cmd,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT);
-                VkBufferImageCopy region{};region.bufferOffset=(i+2)*bytes;region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.imageExtent={w,h,1};
-                vkCmdCopyImageToBuffer(cmd,out[i]->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,staging.buffer,1,&region);
-                out[i]->transition(cmd,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_SHADER_WRITE_BIT);
-            }
+        auto readOutput=[&](VkCommandBuffer cmd,unsigned i) {
+            out[i]->transition(cmd,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+            VkBufferImageCopy region{};region.bufferOffset=(i+2)*bytes;region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.imageExtent={w,h,1};
+            vkCmdCopyImageToBuffer(cmd,out[i]->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,staging.buffer,1,&region);
+            out[i]->transition(cmd,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_SHADER_WRITE_BIT);
+        };
+        auto hostVisible=[&](VkCommandBuffer cmd) {
             VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
             vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
         };
+        auto after=[&](VkCommandBuffer cmd) {for(unsigned i=0;i<3;++i)readOutput(cmd,i);hostVisible(cmd);};
         std::array<float,3> times{0.25f,0.5f,0.75f};
         // Uniform, different endpoints force the released learned head to do observable work.
         for(size_t i=0;i<w*h;++i){uint8_t aa[]={230,20,50,255},bb[]={10,190,210,255};std::memcpy(staging.data+i*4,aa,4);std::memcpy(staging.data+bytes+i*4,bb,4);}
@@ -249,6 +287,119 @@ int main(int argc,char** argv) {
             require(totk_mako_record(context,cmd,0.5f,recorder.queries,error),error);after(cmd);});
         const auto midpoint=cpuBlend(model,{230/255.f,20/255.f,50/255.f},{10/255.f,190/255.f,210/255.f},0.5f);
         for(int c=0;c<3;++c)require(std::abs(staging.data[2*bytes+c]/255.f-midpoint[c])<=1.1f/255,"C ABI single-phase mismatch");
+
+        // The game submits one deadline at a time. The first child computes motion;
+        // later children must match the batch exactly without dispatching that analysis
+        // again. Reusing the SAME source handles with new captured contents is intentional.
+        totk_mako_pair_lease lease{};
+        uint64_t finalTicket=100;
+        std::vector<uint8_t> lastMidpoint;
+        for(unsigned count=1;count<=3;++count) {
+            std::array<float,3> phases{};
+            for(unsigned i=0;i<count;++i)phases[i]=float(i+1)/float(count+1);
+            for(uint32_t y=0;y<h;++y)for(uint32_t x=0;x<w;++x)for(int c=0;c<4;++c) {
+                staging.data[(y*w+x)*4+c]=c==3?255:texture(int(x)+int(count)*13,y,c);
+                staging.data[bytes+(y*w+x)*4+c]=c==3?255:texture(int(x)+int(count)*13-8,y,c);
+            }
+            require(totk_mako_rebind(context,borrowed(a),borrowed(b),error),error);
+            recorder.execute([&](VkCommandBuffer cmd){before(cmd);
+                require(totk_mako_record_batch(context,cmd,phases.data(),count,recorder.queries,error),error);after(cmd);});
+            const std::vector<uint8_t> expected(staging.data+2*bytes,staging.data+(2+count)*bytes);
+            if(count==3)lastMidpoint.assign(expected.begin()+bytes,expected.begin()+2*bytes);
+            require(totk_mako_rebind(context,borrowed(a),borrowed(b),error),error);
+            require(totk_mako_pair_begin(&lease,count*2,count*2+1),"new capture lease");
+            for(unsigned i=0;i<count;++i) {
+                require(totk_mako_pair_recorded(&lease,i),"incremental child reservation");
+                DispatchCount dispatches;
+                recorder.execute([&](VkCommandBuffer cmd){if(!i)before(cmd);
+                    require(totk_mako_record_phase(context,cmd,i,phases[i],recorder.queries,error),error);after(cmd);});
+                require(i ? dispatches.count()==2 : dispatches.count()>2,"incremental phase recomputed or omitted motion analysis");
+                uint64_t stamps[2]{};
+                check(vkGetQueryPoolResults(gpu.device,recorder.queries,0,2,sizeof(stamps),stamps,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT),"per-child model timestamps");
+                require(stamps[1]>stamps[0],"missing incremental child timestamps");
+                require(totk_mako_pair_submitted(&lease,i,++finalTicket),"incremental final ticket");
+                require(totk_mako_pair_retired(&lease,i,finalTicket),"incremental final reader retirement");
+                require(!totk_mako_pair_idle(&lease),"first completion dropped the sibling producer lease");
+                require(std::equal(expected.begin(),expected.begin()+(i+1)*bytes,staging.data+2*bytes),"incremental images differ from batch, or overwrite earlier sibling output");
+                require(!totk_mako_record_phase(context,recorder.command,i,phases[i],recorder.queries,error),"duplicate incremental output accepted");
+            }
+            totk_mako_pair_end(&lease);totk_mako_pair_end(&lease);
+            require(totk_mako_pair_idle(&lease),"finished capture did not release producer lease");
+            std::cout<<"Incremental C ABI: "<<count<<" output(s), exact batch pixels, only first phase computes motion\n";
+        }
+
+        // Queue all siblings before any CPU fence wait, using independent queries
+        // and primary command buffers just like separate deadline submissions.
+        const std::vector<uint8_t> queuedExpected(staging.data+2*bytes,staging.data+5*bytes);
+        require(totk_mako_rebind(context,borrowed(a),borrowed(b),error),error);
+        require(totk_mako_pair_begin(&lease,8,9),"queued sibling lease");
+        {
+            std::array<std::unique_ptr<Recorder>,3> siblings;
+            std::array<uint64_t,3> tickets{};
+            for(auto& sibling:siblings)sibling=std::make_unique<Recorder>(gpu);
+            for(unsigned i=0;i<3;++i) {
+                auto& sibling=*siblings[i];
+                require(totk_mako_pair_recorded(&lease,i),"queued child reservation");
+                sibling.begin();if(!i)before(sibling.command);
+                require(totk_mako_record_phase(context,sibling.command,i,float(i+1)/4,sibling.queries,error),error);
+                readOutput(sibling.command,i);hostVisible(sibling.command);
+                sibling.submit();tickets[i]=++finalTicket;
+                require(totk_mako_pair_submitted(&lease,i,tickets[i]),"queued child's covering ticket");
+            }
+            totk_mako_pair_end(&lease);
+            require(!totk_mako_pair_idle(&lease),"queued readers were released before completion");
+            for(unsigned i=0;i<3;++i) {
+                siblings[i]->wait();
+                require(totk_mako_pair_retired(&lease,i,tickets[i]),"queued child retirement");
+            }
+            require(totk_mako_pair_idle(&lease),"queued readers did not drain");
+            require(std::equal(queuedExpected.begin(),queuedExpected.end(),staging.data+2*bytes),"queued siblings differ from batch without CPU waits");
+        }
+
+        // A model fence can finish while a real downstream output reader remains
+        // queued. Keep that copy behind a host-signaled Vulkan event so this ownership
+        // check does not depend on CPU/GPU speed or a polling delay.
+        require(totk_mako_rebind(context,borrowed(a),borrowed(b),error),error);
+        require(totk_mako_pair_begin(&lease,10,11) && totk_mako_pair_recorded(&lease,0),"delayed-reader lease");
+        recorder.execute([&](VkCommandBuffer cmd){before(cmd);
+            require(totk_mako_record_phase(context,cmd,0,0.5f,recorder.queries,error),error);});
+        const uint64_t modelOnlyTicket=++finalTicket, coveringTicket=++finalTicket;
+        require(vkGetFenceStatus(gpu.device,recorder.fence)==VK_SUCCESS,"model fence did not finish");
+        {
+            Recorder reader(gpu);
+            ReaderGate gate(gpu); // Signals and drains before reader destruction on failures too.
+            reader.begin();gate.hold(reader.command);after(reader.command);reader.submit();
+            require(totk_mako_pair_submitted(&lease,0,coveringTicket),"downstream reader covering ticket");
+            totk_mako_pair_end(&lease);
+            require(vkGetFenceStatus(gpu.device,reader.fence)==VK_NOT_READY,"test failed to keep a real reader pending");
+            require(!totk_mako_pair_retired(&lease,0,modelOnlyTicket),"model-only completion retired a downstream reader");
+            require(!totk_mako_pair_idle(&lease) && !totk_mako_pair_begin(&lease,12,13),"old reader permitted descriptor rebind");
+            gate.release();reader.wait();
+            require(std::equal(lastMidpoint.begin(),lastMidpoint.end(),staging.data+2*bytes),"downstream reader observed changed output contents");
+            require(totk_mako_pair_retired(&lease,0,coveringTicket) && totk_mako_pair_idle(&lease),"final covering fence did not release the pair");
+        }
+
+        // Discard a recorded primary before queue submission. Recording has advanced
+        // CPU layout state, so abandon must poison both Runtime and ownership lease;
+        // resetting descriptors alone cannot make this speculative context reusable.
+        totk_mako_retire(context);
+        require(totk_mako_context_batch(borrowed(a),borrowed(b),abiOutputs.data(),3,w,h,&context,error),error);
+        require(totk_mako_pair_begin(&lease,12,13) && totk_mako_pair_recorded(&lease,0),"abandoned-recording lease");
+        recorder.begin();
+        require(totk_mako_record_phase(context,recorder.command,0,0.5f,recorder.queries,error),error);
+        check(vkEndCommandBuffer(recorder.command),"end discarded recording");
+        require(totk_mako_abandon(context,error) && totk_mako_pair_abandon(&lease,0),"abandon unsent recording");
+        require(!totk_mako_record_phase(context,recorder.command,1,0.75f,recorder.queries,error),"abandoned Runtime recorded another phase");
+        require(!totk_mako_rebind(context,borrowed(a),borrowed(b),error),"abandoned Runtime reused speculative layouts");
+        require(!totk_mako_pair_begin(&lease,14,15),"abandoned lease reused without retiring Runtime");
+        check(vkResetCommandBuffer(recorder.command,0),"discard poisoned command buffer");
+        totk_mako_retire(context);
+        require(totk_mako_context_batch(borrowed(a),borrowed(b),abiOutputs.data(),3,w,h,&context,error),error);
+        lease={};require(totk_mako_pair_begin(&lease,14,15),"fresh Runtime lease after abandoned recording");
+        recorder.execute([&](VkCommandBuffer cmd){before(cmd);
+            require(totk_mako_record_phase(context,cmd,0,0.5f,recorder.queries,error),error);after(cmd);});
+        require(std::equal(lastMidpoint.begin(),lastMidpoint.end(),staging.data+2*bytes),"fresh Runtime after abandoned recording has stale layouts or pixels");
+        totk_mako_pair_end(&lease);
         totk_mako_retire(context);require(totk_mako_precision(context)==-1,"retired context remained active");
         require(totk_mako_shutdown(error),error);
         // Every exposed flow/quality/precision setting executes real shaders and the model.
@@ -263,6 +414,15 @@ int main(int argc,char** argv) {
                     const auto expected=cpuBlend(model,{230/255.f,20/255.f,50/255.f},{10/255.f,190/255.f,210/255.f},phases[pass]);
                     for(size_t i=0;i<w*h;++i)for(int c=0;c<3;++c)
                         require(std::abs(staging.data[(pass+2)*bytes+i*4+c]/255.f-expected[c])<=1.1f/255,"settings matrix disagrees with learned CPU reference");
+                }
+                const std::vector<uint8_t> batch(staging.data+2*bytes,staging.data+(2+phases.size())*bytes);
+                variant.rebind({a.frame(),b.frame()});
+                for(unsigned i=0;i<phases.size();++i) {
+                    DispatchCount dispatches;
+                    recorder.execute([&](VkCommandBuffer cmd){if(!i)before(cmd);
+                        variant.recordPhase(cmd,i,phases[i],recorder.queries);after(cmd);});
+                    require(i ? dispatches.count()==2 : dispatches.count()>2,"settings matrix incremental analysis dispatch count");
+                    require(std::equal(batch.begin(),batch.begin()+(i+1)*bytes,staging.data+2*bytes),"settings matrix incremental pixels differ from batch");
                 }
             };
             const std::array<float,1> two{0.5f};checkBlend(two);
@@ -282,8 +442,8 @@ int main(int argc,char** argv) {
             ++cases;if(variant.halfPrecision())++halfCases;
             std::cout<<"Matrix performance="<<perf<<" flow="<<scale<<" half-requested="<<precision<<" half-active="<<variant.halfPrecision()<<" translation-error="<<errorSquared<<'\n';
         }
-        std::cout<<"Settings matrix: "<<cases<<" cases, "<<halfCases<<" actual FP16 cases; each at 2x/3x/4x/arbitrary phases\n";
-        std::cout<<"PASS: three outputs, learned blend, static/endpoint frames, odd extents, host-owned commands/timestamps, repeated batches, rebind, motion, reduced flow, timestamp rejection\n";
+        std::cout<<"Settings matrix: "<<cases<<" cases, "<<halfCases<<" actual FP16 cases; each at 2x/3x/4x/arbitrary phases, batch and separate incremental submissions\n";
+        std::cout<<"PASS: learned blend, motion, odd extents, exact batch/incremental pixels, new capture serials on reused handles, producer lease, downstream-reader fences, abandoned recording, per-child timestamps and analysis dispatch count\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

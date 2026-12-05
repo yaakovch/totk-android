@@ -36,9 +36,23 @@ presentation and retirement.
 
 Contexts support one to three distinct RGBA8 outputs and arbitrary ordered phases
 in `[0,1]`. A batch computes both endpoint pyramids and the motion field once, then
-the guidance and learned blend for each output. Rebuilding both pyramids makes
-source-ticket contexts safe to rebind after retirement without relying on another
-context's history. There is no implicit frame alternation.
+the guidance and learned blend for each output. The incremental
+`totk_mako_record_phase` entry point preserves that same analysis across separately
+submitted children: the first successful call records analysis and synthesis, and
+later calls record only guidance and learned synthesis for their requested phase.
+Each call writes a different output image and its own two timestamps. Commands
+must be submitted in recording order on the same host queue. This retains each
+child's individual presentation deadline without repeating motion analysis.
+
+The renderer has three bounded pair contexts, each with three output images.
+Capture serials identify image **contents**; reused Vulkan handles do not imply
+cached motion is still valid. A producer lease prevents a fast first child from
+releasing the pair while later siblings are being recorded. Each recorded child
+then pins it through its exact final submission, including downstream output
+copies. All producer and reader ownership must finish before rebind or destruction.
+Rebinding, including identical handles for new captures, clears analysis. Rebuilding
+both pyramids then avoids reliance on another context's history or implicit frame
+alternation. If every pair is still busy, generation is forfeited for that attempt.
 
 Sources must be distinct snapshots, entering and leaving
 `SHADER_READ_ONLY_OPTIMAL`. Sampled RGBA8/BGRA8 UNORM or **SDR** RGBA16F sources are supported.
@@ -46,8 +60,9 @@ The shader uses floating-point sampled images, but its storage output is fixed
 RGBA8; the backend does not perform HDR tone mapping. Outputs enter UNDEFINED on
 first recording and GENERAL thereafter, leaving GENERAL with shader and transfer
 read visibility. Initial internal image transitions happen in the caller's first
-primary. Abandoning that recording invalidates the context; it must not be reused
-with speculative layout state.
+primary. `totk_mako_abandon` invalidates a context when a recorded command buffer is
+discarded before submission. It rejects further recording and rebind; the host
+retires it after any earlier submitted readers, then creates a fresh context.
 
 All calls are serialized by the renderer. Rebind and destruction require retirement
 of every covering command and every output reader. Recording performs no allocation,
@@ -66,6 +81,8 @@ insufficient if the host did not enable it at device creation.
 - Performance mode: narrower coarse search and one fewer refinement level. It is
   Bloodframe's mode, not MAKO's unpublished official Performance model.
 - Precision: FP16 motion when enabled; otherwise FP32. Blend remains FP32.
+- At most three generated children per pair, including adaptive output: up to 4×
+  total. Real-rate, display and GPU-budget limits can reduce the achieved output.
 - Geometry: 2–8192 in each dimension, at most 8,294,400 pixels; odd extents supported.
 - Both backends have interpolation latency. More output frames do not improve the
   input rate of the real game simulation.
@@ -105,9 +122,19 @@ performance mode, odd extents and phase validation. A settings matrix covers bot
 quality choices, all four flow scales and FP32/FP16 when enabled on the test device;
 each case uses 2×, 3×, 4× and arbitrary phases. The C ABI is exercised with actual
 borrowed images, including format/alias rejection, rebind, retirement and shutdown.
-Such synthetic checks do not
-establish Thor driver compatibility or gameplay quality; the integration must also
-be exercised on the target device with its actual Vulkan loader and game scenes.
+The incremental path must match batch pixels exactly across the same matrix. An
+actual Vulkan dispatch observer verifies that the first child includes analysis
+and subsequent children issue only the two phase-specific passes. Reused source
+handles with new contents, abandoned initial recordings, per-child timestamps and
+an event-gated downstream GPU copy exercise the production pair-lease helper. That
+last fixture proves an earlier model fence cannot release a still-pending output
+reader. A separate portable fixture covers zero/reversed capture serials, duplicate
+tickets, producer closure, capacity and poisoned context reuse.
+
+Such synthetic checks do not establish Thor driver compatibility or gameplay
+quality; the integration must also be exercised on the target device with its
+actual Vulkan loader and game scenes. Device diagnostics expose fresh/reused model
+means and pair-capacity misses separately from presented-frame measurements.
 
 ### Repair found during integration
 

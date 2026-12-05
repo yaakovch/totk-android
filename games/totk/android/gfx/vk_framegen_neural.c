@@ -28,11 +28,20 @@ int vk_fg_neural_final_scene(void) { return vk_fg_neural_requested()==VK_FG_NEUR
 #if defined(__ANDROID__) && defined(TOTK_ANDROID_APP)
 #include "../third_party/lsfg/api.h"
 #include "../third_party/mako/api.h"
+#include "../third_party/mako/pair_lease.h"
 #include <dlfcn.h>
 #include <unistd.h>
 extern const char *runtime_android_private_files(void);
 enum { NEURAL_SOURCES=4 };
-typedef struct { totk_lsfg_image image; uint32_t w,h; } neural_source;
+typedef struct { totk_lsfg_image image; uint32_t w,h; uint64_t serial; } neural_source;
+typedef struct {
+    totk_mako_pair_lease lease;
+    totk_lsfg_image output[TOTK_MAKO_PAIR_OUTPUTS];
+    VkDeviceMemory memory[TOTK_MAKO_PAIR_OUTPUTS];
+    uint32_t w,h;
+    int32_t context;
+    int context_valid;
+} neural_pair;
 typedef struct {
     totk_lsfg_image image,bound[2];
     VkDeviceMemory memory;
@@ -40,6 +49,8 @@ typedef struct {
     uint32_t w,h;
     int32_t context;
     int context_valid,pending;
+    unsigned pair,phase_output;
+    int analysis_fresh;
     uint64_t ticket;
 } neural_output;
 static struct {
@@ -56,13 +67,18 @@ static struct {
     __typeof__(&totk_lsfg_record) ls_record;
     __typeof__(&totk_lsfg_shader_set) ls_set;
     __typeof__(&totk_mako_initialize) mk_init;
-    __typeof__(&totk_mako_context) mk_context;
+    __typeof__(&totk_mako_context_batch) mk_context;
     __typeof__(&totk_mako_rebind) mk_rebind;
     __typeof__(&totk_mako_retire) mk_retire;
-    __typeof__(&totk_mako_record) mk_record;
+    __typeof__(&totk_mako_record_phase) mk_record;
+    __typeof__(&totk_mako_abandon) mk_abandon;
     __typeof__(&totk_mako_precision) mk_precision;
     neural_source source[NEURAL_SOURCES];
     neural_output output[VK_PRESENT_SLOT_CAPACITY];
+    neural_pair pair[TOTK_MAKO_PAIR_CAPACITY];
+    unsigned issuing_pair; /* one-based; zero means no open recorder lease */
+    uint64_t capture_serial,pair_capacity_misses,fresh_timed,reused_timed;
+    double fresh_ms,reused_ms;
     uint64_t recorded,completed,missing;
     double sum_ms,max_ms;
     char error[256];
@@ -113,9 +129,10 @@ void vk_fg_neural_device(PFN_vkGetInstanceProcAddr loader) {
     if (!N.field) { refuse("packaged engine ABI unavailable: " symbol); return; } } while (0)
     int ok;
     if (N.engine==VK_FG_NEURAL_MAKO) {
-        LOAD(mk_init,"totk_mako_initialize"); LOAD(mk_context,"totk_mako_context");
+        LOAD(mk_init,"totk_mako_initialize"); LOAD(mk_context,"totk_mako_context_batch");
         LOAD(mk_rebind,"totk_mako_rebind"); LOAD(mk_retire,"totk_mako_retire");
-        LOAD(mk_record,"totk_mako_record"); LOAD(mk_precision,"totk_mako_precision");
+        LOAD(mk_record,"totk_mako_record_phase"); LOAD(mk_precision,"totk_mako_precision");
+        LOAD(mk_abandon,"totk_mako_abandon");
         N.queries=TOTK_MAKO_TIMESTAMPS;
         ok=N.mk_init(loader,V.inst,V.pd,V.dev,path,N.performance,N.flow,
             N.prefer_half && V.has_shader_float16,N.error);
@@ -148,42 +165,112 @@ int vk_fg_neural_capture(unsigned index,VkImage image,VkImageView view,VkFormat 
         refuse("MAKO requires a display-encoded SDR UNORM source view"); return 0;
     }
     pthread_mutex_lock(&N.mu);
-    N.source[index]=(neural_source){{image,view,format},w,h};
+    if (N.capture_serial==UINT64_MAX) {
+        refuse("source capture serial exhausted"); pthread_mutex_unlock(&N.mu); return 0;
+    }
+    /* A subsequent real capture also closes any zero-child/early-return lease.
+     * Only the same recorder thread calls capture and issues sibling phases. */
+    if (N.issuing_pair) {
+        totk_mako_pair_end(&N.pair[N.issuing_pair-1].lease); N.issuing_pair=0;
+    }
+    N.source[index]=(neural_source){{image,view,format},w,h,++N.capture_serial};
     pthread_mutex_unlock(&N.mu); return 1;
 }
+static void image_free(totk_lsfg_image *image,VkDeviceMemory *memory) {
+    if (image->view) vkDestroyImageView(V.dev,image->view,NULL);
+    if (image->image) vkDestroyImage(V.dev,image->image,NULL);
+    if (*memory) vk_memory_release(*memory,VK_MEMORY_SNAPSHOT);
+    *image=(totk_lsfg_image){0}; *memory=VK_NULL_HANDLE;
+}
+static int image_make(totk_lsfg_image *image,VkDeviceMemory *memory,uint32_t w,uint32_t h,VkFormat format) {
+    image->format=format;
+    VkImageCreateInfo ci={VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
+        .format=format,.extent={w,h,1},.mipLevels=1,.arrayLayers=1,.samples=VK_SAMPLE_COUNT_1_BIT,
+        .tiling=VK_IMAGE_TILING_OPTIMAL,.usage=VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    if (vkCreateImage(V.dev,&ci,NULL,&image->image)!=VK_SUCCESS) goto fail;
+    VkMemoryRequirements req; vkGetImageMemoryRequirements(V.dev,image->image,&req);
+    int type=vk_pick_type(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type<0) goto fail;
+    VkMemoryAllocateInfo ai={VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size,.memoryTypeIndex=(uint32_t)type};
+    if (vk_memory_allocate(&ai,memory,VK_MEMORY_SNAPSHOT)!=VK_SUCCESS ||
+            vkBindImageMemory(V.dev,image->image,*memory,0)!=VK_SUCCESS) goto fail;
+    VkImageViewCreateInfo vi={VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=image->image,
+        .viewType=VK_IMAGE_VIEW_TYPE_2D,.format=format,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+    if (vkCreateImageView(V.dev,&vi,NULL,&image->view)!=VK_SUCCESS) goto fail;
+    return 1;
+fail:
+    image_free(image,memory); return 0;
+}
 static void output_free(neural_output *o) {
-    if (o->context_valid) {
-        if (N.engine==VK_FG_NEURAL_MAKO) N.mk_retire(o->context); else N.ls_retire(o->context);
+    /* MAKO images belong to a pair lease; the presentation slot only borrows
+     * one until its final reader retires. LSFG retains its per-output context. */
+    if (N.engine!=VK_FG_NEURAL_MAKO) {
+        if (o->context_valid) N.ls_retire(o->context);
+        image_free(&o->image,&o->memory);
     }
-    if (o->image.view) vkDestroyImageView(V.dev,o->image.view,NULL);
-    if (o->image.image) vkDestroyImage(V.dev,o->image.image,NULL);
-    if (o->memory) vk_memory_release(o->memory,VK_MEMORY_SNAPSHOT);
     if (o->query) vkDestroyQueryPool(V.dev,o->query,NULL);
     *o=(neural_output){0};
 }
 static int output_prepare(neural_output *o,uint32_t w,uint32_t h) {
-    if (o->image.image && o->w==w && o->h==h) return 1;
-    output_free(o);
+    if (N.engine==VK_FG_NEURAL_MAKO && o->query) return 1;
+    if (N.engine!=VK_FG_NEURAL_MAKO) {
+        if (o->image.image && o->w==w && o->h==h) return 1;
+        output_free(o);
+        if (!image_make(&o->image,&o->memory,w,h,VK_FORMAT_R16G16B16A16_SFLOAT)) goto fail;
+    }
     o->w=w; o->h=h;
-    o->image.format=N.engine==VK_FG_NEURAL_MAKO ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R16G16B16A16_SFLOAT;
-    VkImageCreateInfo ci={VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
-        .format=o->image.format,.extent={w,h,1},.mipLevels=1,.arrayLayers=1,.samples=VK_SAMPLE_COUNT_1_BIT,
-        .tiling=VK_IMAGE_TILING_OPTIMAL,.usage=VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
-    if (vkCreateImage(V.dev,&ci,NULL,&o->image.image)!=VK_SUCCESS) goto fail;
-    VkMemoryRequirements req; vkGetImageMemoryRequirements(V.dev,o->image.image,&req);
-    int type=vk_pick_type(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (type<0) goto fail;
-    VkMemoryAllocateInfo ai={VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size,.memoryTypeIndex=(uint32_t)type};
-    if (vk_memory_allocate(&ai,&o->memory,VK_MEMORY_SNAPSHOT)!=VK_SUCCESS ||
-            vkBindImageMemory(V.dev,o->image.image,o->memory,0)!=VK_SUCCESS) goto fail;
-    VkImageViewCreateInfo vi={VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=o->image.image,
-        .viewType=VK_IMAGE_VIEW_TYPE_2D,.format=o->image.format,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
-    if (vkCreateImageView(V.dev,&vi,NULL,&o->image.view)!=VK_SUCCESS) goto fail;
     VkQueryPoolCreateInfo qi={VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,.queryType=VK_QUERY_TYPE_TIMESTAMP,.queryCount=N.queries};
     if (vkCreateQueryPool(V.dev,&qi,NULL,&o->query)!=VK_SUCCESS) goto fail;
     return 1;
 fail:
     output_free(o); refuse("model output allocation failed"); return 0;
+}
+static void pair_free(neural_pair *p) {
+    /* Caller proved both producer closure and every final child ticket. */
+    if (p->context_valid) N.mk_retire(p->context);
+    for (unsigned i=0;i<TOTK_MAKO_PAIR_OUTPUTS;i++) image_free(&p->output[i],&p->memory[i]);
+    *p=(neural_pair){0};
+}
+static int pair_prepare(neural_pair *p,const neural_source *a,const neural_source *b,unsigned slot) {
+    if (p->context_valid && !p->lease.poisoned && p->w==b->w && p->h==b->h) {
+        /* Rebind is mandatory for new capture serials, even identical image
+         * handles. It clears motion from the previous contents of those images. */
+        if (N.mk_rebind(p->context,mako_image(a->image),mako_image(b->image),N.error)) return 1;
+        refuse(N.error); return 0;
+    }
+    pair_free(p); p->w=b->w; p->h=b->h;
+    totk_mako_image outputs[TOTK_MAKO_PAIR_OUTPUTS];
+    for (unsigned i=0;i<TOTK_MAKO_PAIR_OUTPUTS;i++) {
+        if (!image_make(&p->output[i],&p->memory[i],p->w,p->h,VK_FORMAT_R8G8B8A8_UNORM)) {
+            pair_free(p); refuse("MAKO pair output allocation failed"); return 0;
+        }
+        outputs[i]=mako_image(p->output[i]);
+    }
+    if (!N.mk_context(mako_image(a->image),mako_image(b->image),outputs,TOTK_MAKO_PAIR_OUTPUTS,
+            p->w,p->h,&p->context,N.error)) {
+        pair_free(p); refuse(N.error); return 0;
+    }
+    p->context_valid=1;
+    FG_STATUS_LOG("[framegen-neural-context] engine=MAKO slot=%u pair=%u extent=%ux%u outputs=%u shader=%s motion / FP32 learned blend; incremental siblings share one immutable analysis",
+        slot,(unsigned)(p-N.pair),p->w,p->h,TOTK_MAKO_PAIR_OUTPUTS,N.mk_precision(p->context)>0 ? "FP16" : "FP32");
+    return 1;
+}
+static neural_pair *pair_acquire(const neural_source *a,const neural_source *b,unsigned slot) {
+    if (N.issuing_pair) {
+        neural_pair *p=&N.pair[N.issuing_pair-1];
+        if (totk_mako_pair_matches(&p->lease,a->serial,b->serial)) return p;
+        totk_mako_pair_end(&p->lease); N.issuing_pair=0;
+    }
+    for (unsigned i=0;i<TOTK_MAKO_PAIR_CAPACITY;i++) {
+        neural_pair *p=&N.pair[i];
+        if (!totk_mako_pair_idle(&p->lease)) continue;
+        if (!pair_prepare(p,a,b,slot)) return NULL;
+        if (!totk_mako_pair_begin(&p->lease,a->serial,b->serial)) {
+            refuse("MAKO pair capture identity unavailable"); return NULL;
+        }
+        N.issuing_pair=i+1; return p;
+    }
+    N.pair_capacity_misses++; return NULL; /* busy readers: keep real output */
 }
 int vk_fg_neural_interpolate(unsigned previous,unsigned current,unsigned slot,float phase,VkImage *image,VkImageView *view) {
     if (previous>=NEURAL_SOURCES || current>=NEURAL_SOURCES || previous==current ||
@@ -194,26 +281,35 @@ int vk_fg_neural_interpolate(unsigned previous,unsigned current,unsigned slot,fl
     int ok=0;
     if (o->pending || !a->image.image || !b->image.image || a->w!=b->w || a->h!=b->h) goto done;
     if (!output_prepare(o,b->w,b->h)) goto done;
-    if (!o->context_valid) {
-        int made=N.engine==VK_FG_NEURAL_MAKO ?
-            N.mk_context(mako_image(a->image),mako_image(b->image),mako_image(o->image),o->w,o->h,&o->context,N.error) :
-            N.ls_context(a->image,b->image,o->image,o->w,o->h,&o->context,N.error);
-        if (!made) { refuse(N.error); goto done; }
-        o->context_valid=1;
-        char shader[256];
-        if (N.engine==VK_FG_NEURAL_LSFG) (void)N.ls_set(shader);
-        else snprintf(shader,sizeof shader,"%s motion / FP32 learned blend",N.mk_precision(o->context)>0 ? "FP16" : "FP32");
-        FG_STATUS_LOG("[framegen-neural-context] engine=%s slot=%u extent=%ux%u shader=%s",engine_name(),slot,o->w,o->h,shader);
-    } else if (!same_image(o->bound[0],a->image) || !same_image(o->bound[1],b->image)) {
-        int rebound=N.engine==VK_FG_NEURAL_MAKO ? N.mk_rebind(o->context,mako_image(a->image),mako_image(b->image),N.error) :
-            N.ls_rebind(o->context,a->image,b->image,N.error);
-        if (!rebound) { refuse(N.error); goto done; }
+    if (N.engine==VK_FG_NEURAL_MAKO) {
+        neural_pair *p=pair_acquire(a,b,slot);
+        if (!p) goto done;
+        unsigned child=p->lease.used;
+        if (child>=TOTK_MAKO_PAIR_OUTPUTS) { N.pair_capacity_misses++; goto done; }
+        if (!totk_mako_pair_recorded(&p->lease,child)) { refuse("MAKO pair lease lost"); goto done; }
+        VkCommandBuffer cb=vk_cb(); vkCmdResetQueryPool(cb,o->query,0,N.queries);
+        if (!N.mk_record(p->context,VK_SECTION_CB(cb),child,phase,o->query,N.error)) {
+            char original[256]; snprintf(original,sizeof original,"%s",N.error);
+            (void)totk_mako_pair_abandon(&p->lease,child);
+            (void)N.mk_abandon(p->context,N.error);
+            refuse(original); goto done;
+        }
+        o->image=p->output[child]; o->w=p->w; o->h=p->h;
+        o->pair=(unsigned)(p-N.pair)+1; o->phase_output=child; o->analysis_fresh=child==0;
+    } else {
+        if (!o->context_valid) {
+            if (!N.ls_context(a->image,b->image,o->image,o->w,o->h,&o->context,N.error)) { refuse(N.error); goto done; }
+            o->context_valid=1;
+            char shader[256]; (void)N.ls_set(shader);
+            FG_STATUS_LOG("[framegen-neural-context] engine=LSFG slot=%u extent=%ux%u shader=%s",slot,o->w,o->h,shader);
+        } else if (!same_image(o->bound[0],a->image) || !same_image(o->bound[1],b->image)) {
+            if (!N.ls_rebind(o->context,a->image,b->image,N.error)) { refuse(N.error); goto done; }
+        }
+        o->bound[0]=a->image; o->bound[1]=b->image;
+        VkCommandBuffer cb=vk_cb(); vkCmdResetQueryPool(cb,o->query,0,N.queries);
+        if (!N.ls_record(o->context,VK_SECTION_CB(cb),phase,o->query,N.error)) { refuse(N.error); goto done; }
+        o->pair=0; o->analysis_fresh=1;
     }
-    o->bound[0]=a->image; o->bound[1]=b->image;
-    VkCommandBuffer cb=vk_cb(); vkCmdResetQueryPool(cb,o->query,0,N.queries);
-    int recorded=N.engine==VK_FG_NEURAL_MAKO ? N.mk_record(o->context,VK_SECTION_CB(cb),phase,o->query,N.error) :
-        N.ls_record(o->context,VK_SECTION_CB(cb),phase,o->query,N.error);
-    if (!recorded) { refuse(N.error); goto done; }
     o->pending=1; o->ticket=0; N.recorded++;
     *image=o->image.image; *view=o->image.view; ok=1;
 done:
@@ -223,7 +319,11 @@ void vk_fg_neural_submitted(unsigned slot,uint64_t ticket) {
     if (!vk_fg_neural_requested() || slot>=VK_PRESENT_SLOT_CAPACITY) return;
     pthread_mutex_lock(&N.mu);
     neural_output *o=&N.output[slot];
-    if (o->pending && !o->ticket && ticket) o->ticket=ticket;
+    if (o->pending && !o->ticket && ticket) {
+        o->ticket=ticket;
+        if (o->pair && !totk_mako_pair_submitted(&N.pair[o->pair-1].lease,o->phase_output,ticket))
+            refuse("MAKO child final ticket did not match its pair lease");
+    }
     else if (o->pending) refuse("missing or duplicate final output submit ticket");
     pthread_mutex_unlock(&N.mu);
 }
@@ -238,12 +338,32 @@ int vk_fg_neural_complete(unsigned slot) {
     uint64_t mask=V.timestamp_bits>=64 ? UINT64_MAX : (UINT64_C(1)<<V.timestamp_bits)-1;
     double ms=result==VK_SUCCESS ? (double)((time[N.queries-1]-time[0])&mask)*V.props.limits.timestampPeriod/1e6 : NAN;
     ok=isfinite(ms) && ms>0;
-    if (ok) { N.completed++; N.sum_ms+=ms; if (ms>N.max_ms) N.max_ms=ms; } else N.missing++;
+    if (ok) {
+        N.completed++; N.sum_ms+=ms; if (ms>N.max_ms) N.max_ms=ms;
+        if (o->analysis_fresh) { N.fresh_timed++; N.fresh_ms+=ms; }
+        else { N.reused_timed++; N.reused_ms+=ms; }
+    } else N.missing++;
     /* The exact covering fence, independently of timestamp availability, owns
      * resource reuse. Missing timing refuses the generated image, never counts as zero. */
-    o->pending=0; o->ticket=0;
+    if (o->pair && !totk_mako_pair_retired(&N.pair[o->pair-1].lease,o->phase_output,o->ticket)) {
+        refuse("MAKO pair reader retirement did not match its final ticket"); ok=0;
+    }
+    o->pending=0; o->ticket=0; o->pair=0;
 done:
     pthread_mutex_unlock(&N.mu); return ok;
+}
+int vk_fg_neural_analysis_fresh(unsigned slot) {
+    if (!vk_fg_neural_requested() || slot>=VK_PRESENT_SLOT_CAPACITY) return 1;
+    pthread_mutex_lock(&N.mu); int fresh=N.output[slot].analysis_fresh;
+    pthread_mutex_unlock(&N.mu); return fresh;
+}
+void vk_fg_neural_pair_end(void) {
+    if (vk_fg_neural_requested()!=VK_FG_NEURAL_MAKO) return;
+    pthread_mutex_lock(&N.mu);
+    if (N.issuing_pair) {
+        totk_mako_pair_end(&N.pair[N.issuing_pair-1].lease); N.issuing_pair=0;
+    }
+    pthread_mutex_unlock(&N.mu);
 }
 void vk_fg_neural_tick(int scene) {
     if (!vk_fg_neural_requested()) return;
@@ -255,9 +375,12 @@ void vk_fg_neural_tick(int scene) {
 void vk_fg_neural_stats(void) {
     if (!vk_fg_neural_requested()) return;
     pthread_mutex_lock(&N.mu);
-    FG_STATUS_LOG("[framegen-neural-stats] engine=%s recorded=%llu timed=%llu timing-missing=%llu model-gpu-mean=%.3fms model-gpu-max=%.3fms; model completion only, not presented FPS",
+    FG_STATUS_LOG("[framegen-neural-stats] engine=%s recorded=%llu timed=%llu timing-missing=%llu model-gpu-mean=%.3fms model-gpu-max=%.3fms fresh-timed=%llu fresh-mean=%.3fms reused-timed=%llu reused-mean=%.3fms pair-capacity-misses=%llu; model completion only, not presented FPS",
         engine_name(),(unsigned long long)N.recorded,(unsigned long long)N.completed,(unsigned long long)N.missing,
-        N.completed ? N.sum_ms/N.completed : 0,N.max_ms);
+        N.completed ? N.sum_ms/N.completed : 0,N.max_ms,
+        (unsigned long long)N.fresh_timed,N.fresh_timed ? N.fresh_ms/N.fresh_timed : 0,
+        (unsigned long long)N.reused_timed,N.reused_timed ? N.reused_ms/N.reused_timed : 0,
+        (unsigned long long)N.pair_capacity_misses);
     pthread_mutex_unlock(&N.mu);
 }
 #else
@@ -271,6 +394,8 @@ int vk_fg_neural_interpolate(unsigned a,unsigned b,unsigned s,float p,VkImage *i
 }
 void vk_fg_neural_submitted(unsigned s,uint64_t t) { (void)s;(void)t; }
 int vk_fg_neural_complete(unsigned s) { (void)s;return !vk_fg_neural_requested(); }
+int vk_fg_neural_analysis_fresh(unsigned s) { (void)s;return 1; }
+void vk_fg_neural_pair_end(void) {}
 void vk_fg_neural_tick(int s) { (void)s; }
 void vk_fg_neural_stats(void) {}
 #endif

@@ -34,6 +34,17 @@ int totk_mako_record(int32_t context, VkCommandBuffer commands, float phase,
     VkQueryPool timestamps, char error[256]);
 int totk_mako_record_batch(int32_t context, VkCommandBuffer commands, const float *phases,
     uint32_t count, VkQueryPool timestamps, char error[256]);
+/* Incremental siblings share the immutable pair's motion/mask. First successful
+ * call records analysis + synthesis, later calls only phase-specific synthesis.
+ * Output indices must be unique, phases strictly increasing. All calls must be
+ * submitted in recording order to the same host queue. A rebind (even with the
+ * same image handles) starts a new capture generation and clears cached motion.
+ * The host pins the context through issuance AND every downstream output reader. */
+int totk_mako_record_phase(int32_t context, VkCommandBuffer commands, uint32_t output,
+    float phase, VkQueryPool timestamps, char error[256]);
+/* Explicitly poison a context after an unsubmitted recorded CB is abandoned.
+ * No further record/rebind is allowed; retire after all earlier work/readers. */
+int totk_mako_abandon(int32_t context, char error[256]);
 int totk_mako_precision(int32_t context); /* 1: FP16 motion/FP32 blend; 0: FP32; -1: missing context. */
 const char *totk_mako_notices(void);
 /* All contexts must have retired first; does not destroy any host Vulkan handle. */
