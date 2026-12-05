@@ -34,6 +34,20 @@ static inline unsigned vk_present_slots_buffers(int interpolating, unsigned lead
         VK_PRESENT_SLOT_DEFAULT_BUFFERS;
 }
 
+/* A retained neural burst may overlap three compositor owners (CURRENT plus
+ * PREVIOUS for each of two pending transactions), one dequeued prior child,
+ * and both real pair members. Reserve those six disjoint owners plus this
+ * pair's children. Fixed2x/3x already have seven/eight slots; fixed4x needs nine.
+ * This only raises the active portion of the existing lazy pool. A stalled
+ * compositor or excess demand still forfeits work; no ownership is released
+ * early and the transaction capacity and global image bound never increase. */
+static inline unsigned vk_present_neural_buffers(unsigned ordinary, unsigned max_children) {
+    if (!max_children || ordinary>=VK_PRESENT_SLOT_CAPACITY) return ordinary;
+    unsigned children=max_children>3 ? 3 : max_children;
+    unsigned needed=6+children;
+    return needed>ordinary ? needed : ordinary;
+}
+
 
 /* AHB retains CURRENT independently of the pending-credit budget: two banked
  * frames need CURRENT + three pending buffers. Explicit smaller overrides win

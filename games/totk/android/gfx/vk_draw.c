@@ -10314,6 +10314,9 @@ static void present_window(const tex_t *t, double period, const int crop[4]) {
             (vk_fg_locked() || (vk_fg_adaptive() && runtime_fps_adaptive_output_hz())) ?
                 vk_fg_lead_refreshes() : 0,
             vk_present_buffer_count(e, getenv("TOTK_ACQUIRE_SLACK")),scene_fsr);
+        if (vk_fg_neural_requested())
+            g_pres_active=(int)vk_present_neural_buffers((unsigned)g_pres_active,
+                runtime_fps_adaptive_max_children());
         if (g_pres_active != VK_PRESENT_SLOT_DEFAULT_BUFFERS)
             LOGV("window present: %d presenter buffers (default %d; guest texture count unchanged)",
                  g_pres_active, VK_PRESENT_SLOT_DEFAULT_BUFFERS);
