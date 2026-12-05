@@ -195,7 +195,8 @@ struct ProbeTrace {
     PFN_vkCmdUpdateBuffer updateBuffer=vkCmdUpdateBuffer;
     PFN_vkAllocateDescriptorSets allocateSets=vkAllocateDescriptorSets;
     PFN_vkUpdateDescriptorSets updateSets=vkUpdateDescriptorSets;
-    unsigned phaseUpdates{},refreshUpdates{},descriptorAllocations{},descriptorUpdates{};
+    unsigned phaseUpdates{},refreshUpdates{},warpPhaseUpdates{},descriptorAllocations{},descriptorUpdates{};
+    float warpPhase{};
     unsigned uniformWrites{},wrongUniformRanges{};
     float phase{};
     unsigned dispatches{},copies{},stamps{},creates{},allocations{},submits{},waits{},invalidations{};
@@ -270,7 +271,16 @@ struct ProbeTrace {
                 VkDeviceSize size,const void *data) {
             // The default-on refresh re-writes whole 48-byte constant buffers;
             // a fractional phase update writes only the 4-byte timestamp.
-            if (offset==0 && size==48 && data) { ++active->refreshUpdates; active->updateBuffer(cb,buffer,offset,size,data); return; }
+            if (offset==0 && size==48 && data) {
+                ++active->refreshUpdates;
+                // Two mipmaps +56 alpha dispatches +5 beta dispatches: warp
+                // phase must change AFTER Beta and BEFORE any gamma/delta.
+                if (active->dispatches%pairDispatches==63) {
+                    ++active->warpPhaseUpdates;
+                    std::memcpy(&active->warpPhase,static_cast<const uint8_t*>(data)+28,sizeof(float));
+                }
+                active->updateBuffer(cb,buffer,offset,size,data); return;
+            }
             ++active->phaseUpdates;
             if (offset!=28 || size!=sizeof(float) || !data) active->bad=true;
             else std::memcpy(&active->phase,data,sizeof(float));
@@ -582,6 +592,91 @@ static void probe_tests(VkInstance instance,Vulkan& vk,LSFG_3_1::Context& refere
     expect(totk_lsfg_probe_write(context,directory.path.c_str(),error),false,"retired probe context");
     std::puts("PASS real probe C ABI: strict literal opt-in, targeted usage, allocation failure/reuse, both seven-level snapshots, actual rebound metadata, noncoherent invalidation, exact ordinary-output equality, no-capture and fence-owned retirement");
 }
+struct PhasePoolTrace {
+        inline static std::vector<std::pair<VkBuffer,Pool::ConstantBuffer>> writes;
+        inline static unsigned barriers;
+        inline static bool bad;
+        PFN_vkCmdUpdateBuffer update=vkCmdUpdateBuffer;
+        PFN_vkCmdPipelineBarrier2 barrier=vkCmdPipelineBarrier2;
+        PhasePoolTrace() {
+            writes.clear(); barriers=0; bad=false;
+            vkCmdUpdateBuffer=[](VkCommandBuffer,VkBuffer buffer,VkDeviceSize offset,
+                    VkDeviceSize size,const void *bytes) {
+                if (offset || size!=sizeof(Pool::ConstantBuffer) || !bytes) { bad=true; return; }
+                Pool::ConstantBuffer data{}; std::memcpy(&data,bytes,sizeof data);
+                writes.emplace_back(buffer,data);
+            };
+            vkCmdPipelineBarrier2=[](VkCommandBuffer,const VkDependencyInfo *dependency) {
+                const bool after=barriers++%2;
+                if (!dependency || dependency->bufferMemoryBarrierCount!=3 ||
+                    dependency->imageMemoryBarrierCount || dependency->memoryBarrierCount) { bad=true; return; }
+                for (unsigned i=0;i<3;i++) {
+                    const auto& b=dependency->pBufferMemoryBarriers[i];
+                    if (b.offset || b.size!=sizeof(Pool::ConstantBuffer) ||
+                        b.srcQueueFamilyIndex!=VK_QUEUE_FAMILY_IGNORED ||
+                        b.dstQueueFamilyIndex!=VK_QUEUE_FAMILY_IGNORED ||
+                        b.srcStageMask!=(after ? VK_PIPELINE_STAGE_2_TRANSFER_BIT : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) ||
+                        b.srcAccessMask!=(after ? VK_ACCESS_2_TRANSFER_WRITE_BIT :
+                            VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT) ||
+                        b.dstStageMask!=(after ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_TRANSFER_BIT) ||
+                        b.dstAccessMask!=(after ? VK_ACCESS_2_UNIFORM_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT)) bad=true;
+                }
+            };
+        }
+        ~PhasePoolTrace() { vkCmdUpdateBuffer=update; vkCmdPipelineBarrier2=barrier; }
+};
+
+struct ContextAllocationTrace {
+    inline static uint64_t bytes{};
+    inline static unsigned allocations{};
+    inline static PFN_vkAllocateMemory original{};
+    ContextAllocationTrace() {
+        bytes=0; allocations=0; original=vkAllocateMemory;
+        vkAllocateMemory=[](VkDevice device,const VkMemoryAllocateInfo *info,
+                const VkAllocationCallbacks *callbacks,VkDeviceMemory *memory) {
+            const auto result=original(device,info,callbacks,memory);
+            if (result==VK_SUCCESS) { bytes+=info->allocationSize; ++allocations; }
+            return result;
+        };
+    }
+    ~ContextAllocationTrace() { vkAllocateMemory=original; }
+};
+
+static void phase_pool_tests(Vulkan& vk) {
+    // Observe the real ResourcePool recorder, including gamma/delta's three
+    // distinct first-iteration variants. The old final-blend-only phase path
+    // passed pixel tests with a mock Generate shader but failed this contract.
+    Pool::ResourcePool pool(true,2.0f);
+    const std::array<Core::Buffer,3> phaseBuffers{
+        pool.getBuffer(vk.device,.5f),pool.getBuffer(vk.device,.5f,true),
+        pool.getBuffer(vk.device,.5f,false,true)};
+    const auto preprocessing=pool.getBuffer(vk.device,0.f);
+    const std::array<Pool::ConstantBuffer,3> created{
+        pool.getBufferData(.5f),pool.getBufferData(.5f,true),
+        pool.getBufferData(.5f,false,true)};
+    PhasePoolTrace trace;
+    // Calls are intercepted above; use a non-null borrowed handle so the
+    // wrapper does not try to dereference an absent owned command buffer.
+    const Core::CommandBuffer commands(reinterpret_cast<VkCommandBuffer>(uintptr_t{1}));
+    constexpr std::array<float,5> phases{.25f,.5f,.75f,0.f,1.f};
+    for (const float phase:phases) pool.recordPhase(commands,phase);
+    if (trace.bad || trace.barriers!=phases.size()*2 || trace.writes.size()!=phases.size()*3)
+        throw std::runtime_error("phase recorder lost full-uniform dependencies");
+    for (size_t p=0;p<phases.size();p++) for (size_t i=0;i<3;i++) {
+        const auto& [buffer,data]=trace.writes[p*3+i];
+        auto expected=created[i]; expected.timestamp=phases[p];
+        if (buffer!=phaseBuffers[i].handle() || buffer==preprocessing.handle() ||
+            std::memcmp(&data,&expected,sizeof data))
+            throw std::runtime_error("gamma/delta phase differs or preprocessing constants were modified");
+    }
+    bool refused=false;
+    try { pool.recordPhase(commands,NAN); }
+    catch (const std::exception&) { refused=true; }
+    if (!refused || trace.barriers!=phases.size()*2 || trace.writes.size()!=phases.size()*3)
+        throw std::runtime_error("invalid phase mutated command stream");
+    std::puts("PASS gamma/delta phase uniforms: quarter/midpoint/three-quarter/endpoints, all flags preserved, preprocessing unchanged, exact GPU barriers");
+}
+
 static void fractional_tests(VkInstance instance,Vulkan& vk,LSFG_3_1::Context& context,
         const std::array<Core::Image,3>& owners,const char *dll,bool perf,float flow,
         bool direct,bool hdr,unsigned bytes,const std::vector<uint8_t>& legacy) {
@@ -606,7 +701,9 @@ static void fractional_tests(VkInstance instance,Vulkan& vk,LSFG_3_1::Context& c
         if (trace.bad || trace.creates || trace.allocations || trace.descriptorAllocations ||
             trace.descriptorUpdates || trace.submits || trace.waits ||
             trace.dispatches!=ProbeTrace::pairDispatches*pairs || trace.phaseUpdates!=updates ||
-            (updates && std::memcmp(&trace.phase,&phase,sizeof phase)))
+            trace.warpPhaseUpdates!=updates*3 ||
+            (updates && (std::memcmp(&trace.phase,&phase,sizeof phase) ||
+                         std::memcmp(&trace.warpPhase,&phase,sizeof phase))))
             throw std::runtime_error("fractional record allocated resources or lost exact command-owned phase");
     };
     auto finite=[&](const std::vector<uint8_t>& pixels) {
@@ -722,7 +819,7 @@ static void fractional_tests(VkInstance instance,Vulkan& vk,LSFG_3_1::Context& c
         if (readback(vk,snapshots[0],bytes)!=outputs[2] || readback(vk,snapshots[1],bytes)!=outputs[5])
             throw std::runtime_error("multiple in-flight frames reused timestamp storage before prior GPU readers retired");
     }
-    if (direct && hdr) {
+    if (direct && hdr && std::strncmp(dll,"mock:",5)) {
         ProbeABI abi;
         char error[256]{};
         auto expect=[&](int result,bool success,const char *what) {
@@ -763,11 +860,20 @@ static void fractional_tests(VkInstance instance,Vulkan& vk,LSFG_3_1::Context& c
         }
         totk_lsfg_retire(id);
     }
-    std::puts("PASS actual user-DLL finite endpoint/near-endpoint/nonmidpoint phases, byte-exact legacy .5, bounded resources and command-owned timestamps");
+    std::printf("PASS %s finite endpoint/near-endpoint/nonmidpoint phases, byte-exact legacy .5, all warping uniforms, bounded resources and command-owned timestamps\n",
+        std::strncmp(dll,"mock:",5) ? "actual user-DLL" : "MIT mock");
 }
 
 int main(int argc,char **argv) {
  try {
+    if (argc==2 && !std::strcmp(argv[1],"phase-pool")) {
+        Core::Instance instance;
+        Core::Device owned(instance,0x1463ABAC);
+        Vulkan vk{.device={owned.getPhysicalDevice(),owned.handle(),owned.getComputeQueue(),
+            owned.getComputeFamilyIdx(),owned.supportsNullDescriptor()}};
+        phase_pool_tests(vk);
+        return 0;
+    }
     if (argc!=3 && argc!=5) { std::fprintf(stderr,"usage: lsfgtest /absolute/path/to/user/Lossless.dll rgba16f|rgb10a2|rgba8 [edge-width edge-height]\n"); return 2; }
     bool edges=argc==5;
     bool hdr=!std::strcmp(argv[2],"rgba16f"),ten=!std::strcmp(argv[2],"rgb10a2");
@@ -802,6 +908,7 @@ int main(int argc,char **argv) {
     std::puts("PASS missing user-DLL loader refusal");
     vk.commandPool=Core::CommandPool(vk.device); vk.descriptorPool=Core::DescriptorPool(vk.device);
     vk.resources=Pool::ResourcePool(hdr,1.0f/flow); vk.shaders=Pool::ShaderPool(shaders);
+    phase_pool_tests(vk);
     VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(vk.device.getPhysicalDevice(),&props);
     std::printf("LSFG host GPU: %s; %s shaders, %s %s, model=%s flow=%.2f\n",
         props.deviceName,mock ? "MIT mock" : "actual user-DLL",argv[2],
@@ -821,6 +928,20 @@ int main(int argc,char **argv) {
     if (direct) for (unsigned i=0;i<3;i++)
         shared[i]=Core::Image(owners[i].handle(),owners[i].getView(),{W,H},format,VK_IMAGE_LAYOUT_UNDEFINED);
     LSFG_3_1::Context context(vk,std::move(shared),{W,H},format,direct);
+    std::vector<LSFG_3_1::Context> extraContexts;
+    if (const char *countText=std::getenv("LSFG_TEST_CONTEXTS")) {
+        const unsigned count=std::strtoul(countText,nullptr,10);
+        if (!direct || count<2 || count>9) throw std::runtime_error("LSFG_TEST_CONTEXTS requires direct mode and2..9");
+        ContextAllocationTrace trace;
+        for (unsigned i=1;i<count;i++) {
+            std::array<Core::Image,3> borrowed;
+            for (unsigned j=0;j<3;j++) borrowed[j]=Core::Image(owners[j].handle(),owners[j].getView(),
+                owners[j].getExtent(),format,VK_IMAGE_LAYOUT_UNDEFINED);
+            extraContexts.emplace_back(vk,std::move(borrowed),VkExtent2D{W,H},format,true);
+        }
+        std::printf("PASS %u simultaneous context descriptor allocations; extra-context VkDeviceMemory=%llu bytes/%u allocations (host-driver allocation, excludes borrowed inputs/outputs)\n",
+            count,(unsigned long long)trace.bytes,trace.allocations);
+    }
     std::array<std::vector<uint8_t>,2> normalized;
     for (unsigned frame=0;frame<2;frame++) {
         const unsigned cropW=drs ? W*(frame ? 5u : 3u)/(frame ? 8u : 4u) : W;
@@ -953,6 +1074,7 @@ int main(int argc,char **argv) {
         if (!hdr || wrong || history_changes || pixels.empty() || !std::isfinite(milliseconds) || milliseconds<=0)
             throw std::runtime_error("mock direct midpoint/layout/history/timestamp failure");
         std::puts("PASS MIT mock same-device pair, reduced-channel descriptors, borrowed device/command lifetime, all 30 timestamp markers and deterministic output");
+        fractional_tests(instance.handle(),vk,context,owners,argv[1],perf,flow,direct,hdr,bytes,reference);
         return 0;
     }
     uint64_t bright=0,xsum=0,nonfinite=0,bad_edges=0;

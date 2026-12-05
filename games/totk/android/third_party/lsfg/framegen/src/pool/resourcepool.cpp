@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
 #include <stdexcept>
 
 using namespace LSFG;
@@ -44,12 +45,50 @@ Core::Buffer ResourcePool::getBuffer(
 
     // create the buffer; the default-on refresh re-writes it with vkCmdUpdateBuffer
     const ConstantBuffer data = getBufferData(timestamp, firstIter, firstIterS);
-    const bool refresh = Core::uboRefreshEnabled();
+    // Even with the corruption-workaround refresh disabled, arbitrary-phase
+    // interpolation must update the uniforms consumed by gamma and delta.
     Core::Buffer buffer(device, data, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-        (refresh ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0u));
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     buffers[hash] = buffer;
-    if (refresh) refreshed.emplace_back(buffer, data);
+    refreshed.emplace_back(buffer, data);
     return buffer;
+}
+
+void ResourcePool::recordPhase(const Core::CommandBuffer& commands,float timestamp) {
+    if (!std::isfinite(timestamp) || timestamp<0.f || timestamp>1.f)
+        throw std::runtime_error("LSFG timestamp must be finite in [0,1]");
+    constexpr size_t capacity=16;
+    if (refreshed.size()>capacity)
+        throw std::runtime_error("LSFG phase update supports at most 16 pooled constant buffers");
+    std::array<VkBufferMemoryBarrier2,capacity> barriers{};
+    std::array<ConstantBuffer,capacity> data{};
+    uint32_t count=0;
+    for (const auto& [buffer,created]:refreshed) {
+        // Original timestamp zero marks mipmaps. Beta also shares a .5 buffer;
+        // the caller restores it before Beta and calls us after Beta's reads.
+        // Inspect immutable creation bytes, never the previously recorded phase.
+        if (created.timestamp==0.f) continue;
+        data[count]=created; data[count].timestamp=timestamp;
+        barriers[count++]={.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask=VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask=VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT,.dstAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+            .buffer=buffer.handle(),.offset=0,.size=sizeof(ConstantBuffer)};
+    }
+    if (!count) return;
+    VkDependencyInfo dependency{.sType=VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .bufferMemoryBarrierCount=count,.pBufferMemoryBarriers=barriers.data()};
+    vkCmdPipelineBarrier2(commands.handle(),&dependency);
+    for (uint32_t i=0;i<count;++i)
+        vkCmdUpdateBuffer(commands.handle(),barriers[i].buffer,0,sizeof(ConstantBuffer),&data[i]);
+    for (uint32_t i=0;i<count;++i) {
+        barriers[i].srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        barriers[i].srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        barriers[i].dstStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        barriers[i].dstAccessMask=VK_ACCESS_2_UNIFORM_READ_BIT;
+    }
+    vkCmdPipelineBarrier2(commands.handle(),&dependency);
 }
 
 void ResourcePool::recordRefresh(const Core::CommandBuffer& commands) {

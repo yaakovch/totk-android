@@ -12,6 +12,7 @@ is included.
 | Compiled component | Exact pin | License |
 | --- | --- | --- |
 | framegen and `extract/trans.*` | upstream pin above | MIT, `LICENSE.md` |
+| Native SPIR-V set mapping/binding adaptation | [Bloodframe `f4ac713aef58d9403a136e179b3b0d163d85eb66`](https://github.com/ducvd89/bloodframe/tree/f4ac713aef58d9403a136e179b3b0d163d85eb66), `android/bb_spirv.cpp` | MIT, attribution in `LICENSE.md`, `notices.h`, `spirv.hpp` |
 | [DXBC/DXVK compiler](https://github.com/PancakeTAS/dxbc) | `78ab59a8aaeb43cd1b0a5e91ba86722433a10b78` | zlib/libpng, `third_party/dxbc/LICENSE.md` |
 | DXBC-bundled Khronos SPIR-V/GLSL headers | files at that DXBC pin | MIT-style Khronos permission, original header notices retained |
 | [pe-parse](https://github.com/trailofbits/pe-parse) native parser and codecvt | `31ac5966503689d5693cd9fb520bd525a8710e17` | MIT, `third_party/pe-parse/LICENSE` plus per-file notices |
@@ -51,8 +52,9 @@ Our bridge, loader, build definitions and tests are MIT.
    already in real-ticket accounting, never added again as external cost.
 5. Normal/performance shader selection maps DXBC resources255–279 and
    255–256/280–302 respectively. Performance tensors/descriptors use reduced
-   channels. Flow width/height is0.5/0.75/1.0 of input; the internal constant
-   is the reciprocal scale. Defaults are normal/0.5 on every device.
+   channels. Flow width/height supports0.25/0.5/0.75/1.0 of input; the internal
+   constant is the reciprocal scale. The flow extent must be at least128 pixels
+   on both axes so Beta's last level is nonempty. The caller chooses defaults.
    Resource identities/channel counts were cross-checked against the upstream
    interface inventory at
    https://git.lsfg-vk.dev/lsfg-vk-archive/plain/lsfg-vk-backend/src/extraction/shader_registry.cpp;
@@ -76,6 +78,21 @@ Our bridge, loader, build definitions and tests are MIT.
    between buffer barriers. On Odin the pooled buffers were observed overwritten
    after upload by an unidentified writer; this restores them before every read
    and is byte-identical on lavapipe. It is a workaround, not a root-cause fix.
+10. Arbitrary-phase recording updates the complete gamma/delta uniform ABI,
+    using command-owned48-byte copies and GPU dependencies. The old fractional
+    path changed only Generate's final blend and left optical-flow warping at
+    `.5`. Beta shares the pooled `.5` uniform but always needs its original value:
+    restore `.5` before Beta, then publish the requested phase after Beta and
+    before gamma/delta. This ordering also holds with UBO refresh disabled.
+11. `totk_lsfg_initialize_v2` prefers the user's native FP16 SPIR-V resource set
+    (DXBC resource ID +49), then native FP32 (+98), then translated DXBC. It
+    accepts only caller-reported **enabled** device features. Whole sets are
+    checked for bounded resources, known capabilities, compute entry point,
+    set0 and the exact descriptor-class counts before binding renumbering.
+    A first-context shader/pipeline rejection may demote the set while no
+    contexts or GPU work exist; OOM/device-loss errors are not demotions.
+    `totk_lsfg_shader_set` reports the active set and fallback reason, including
+    after context creation. The v1 initializer retains DXBC compatibility.
 
 `CMakeLists.txt` builds an isolated `libtotk_lsfg.so`. Hidden/version-scripted
 symbols and `-Bsymbolic` prevent volk's dispatch globals from interposing the
@@ -88,9 +105,17 @@ The app reads only `<private files>/lsfg/Lossless.dll`. It must come from the
 user's own purchased Lossless Scaling installation; the user is responsible
 for its license terms. This code grants no rights to that proprietary software.
 Translation uses memory only: there is no exported/derived disk cache.
-`shaders.cpp` accepts only the selected normal/performance3.1 DXBC interface,
-translates on demand, and shares compiled shader modules across retained contexts.
+`shaders.cpp` accepts the selected normal/performance3.1 resource interface,
+reads native SPIR-V or translates DXBC in memory, and shares compiled shader
+modules across retained contexts. It never executes a Windows DLL. The source
+file is bounded to64MiB and each selected shader resource to16MiB.
 No proprietary bytes are required to build the universal APK.
+
+The DLL-free native interface test is `python -m unittest discover -s tests -p
+test_lsfg_spirv.py -v`. The host Vulkan harness also accepts `lsfgtest phase-pool`
+to inspect every gamma/delta phase uniform and its exact barriers without a DLL
+or shader compiler. These checks validate interfaces and command recording;
+they do not establish optical-flow quality, Android performance or scanout.
 
 Optional host test, run from an out-of-tree scratch directory with the user's
 DLL left in place:

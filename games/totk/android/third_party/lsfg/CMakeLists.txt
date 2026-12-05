@@ -10,7 +10,7 @@ option(TOTK_LSFG_HOST_TEST "Native-image host test; no AHB or external semaphore
 file(GLOB CORE CONFIGURE_DEPENDS framegen/src/common/*.cpp framegen/src/core/*.cpp framegen/src/pool/*.cpp
     framegen/v3.1_src/*.cpp framegen/v3.1_src/shaders/*.cpp)
 file(GLOB DXBC CONFIGURE_DEPENDS third_party/dxbc/src/dxbc/*.cpp third_party/dxbc/src/spirv/*.cpp third_party/dxbc/src/util/*.cpp)
-add_library(lsfg_backend STATIC ${CORE} ${DXBC} third_party/volk/volk.c shaders.cpp extract/trans.cpp
+add_library(lsfg_backend STATIC ${CORE} ${DXBC} third_party/volk/volk.c shaders.cpp spirv.cpp extract/trans.cpp
     third_party/pe-parse/src/buffer.cpp third_party/pe-parse/src/parse.cpp third_party/pe-parse/src/unicode_codecvt.cpp)
 target_include_directories(lsfg_backend PUBLIC . framegen/include framegen/public framegen/v3.1_include
     third_party/volk third_party/pe-parse/include third_party/dxbc/include/dxbc

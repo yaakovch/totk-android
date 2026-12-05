@@ -46,20 +46,25 @@ ShaderModule::ShaderModule(const Core::Device& device, const std::vector<uint8_t
     };
     VkDescriptorSetLayout descriptorSetLayout{};
     res = vkCreateDescriptorSetLayout(device.handle(), &layoutDesc, nullptr, &descriptorSetLayout);
-    if (res != VK_SUCCESS || !descriptorSetLayout)
+    if (res != VK_SUCCESS || !descriptorSetLayout) {
+        if (descriptorSetLayout) vkDestroyDescriptorSetLayout(device.handle(),descriptorSetLayout,nullptr);
+        vkDestroyShaderModule(device.handle(),shaderModuleHandle,nullptr);
         throw LSFG::vulkan_error(res, "Failed to create descriptor set layout");
+    }
 
     // store module and layout in shared ptr
     this->shaderModule = std::shared_ptr<VkShaderModule>(
         new VkShaderModule(shaderModuleHandle),
         [dev = device.handle()](VkShaderModule* shaderModuleHandle) {
             vkDestroyShaderModule(dev, *shaderModuleHandle, nullptr);
+            delete shaderModuleHandle;
         }
     );
     this->descriptorSetLayout = std::shared_ptr<VkDescriptorSetLayout>(
         new VkDescriptorSetLayout(descriptorSetLayout),
         [dev = device.handle()](VkDescriptorSetLayout* layout) {
             vkDestroyDescriptorSetLayout(dev, *layout, nullptr);
+            delete layout;
         }
     );
 }

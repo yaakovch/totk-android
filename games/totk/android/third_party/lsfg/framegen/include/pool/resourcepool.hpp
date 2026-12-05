@@ -90,6 +90,13 @@ namespace LSFG::Pool {
         /// unidentified writer; this is the workaround, not a root-cause fix.
         void recordRefresh(const Core::CommandBuffer& buffer);
 
+        /// Set every phase-dependent gamma/delta/generate uniform to the same
+        /// requested interpolation phase. Command-owned full-ABI updates are
+        /// ordered after prior compute reads. Beta shares the no-first-iteration
+        /// buffer: caller MUST restore .5 before Beta and set this phase after
+        /// Beta, before gamma/delta. Mipmaps' timestamp-zero buffer is untouched.
+        void recordPhase(const Core::CommandBuffer& buffer, float timestamp);
+
     private:
         std::unordered_map<uint64_t, Core::Buffer> buffers;
         std::vector<std::pair<Core::Buffer, ConstantBuffer>> refreshed; // creation order

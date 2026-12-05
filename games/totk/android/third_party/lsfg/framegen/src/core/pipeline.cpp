@@ -39,20 +39,25 @@ Pipeline::Pipeline(const Core::Device& device, const ShaderModule& shader) {
     VkPipeline pipelineHandle{};
     res = vkCreateComputePipelines(device.handle(),
         VK_NULL_HANDLE, 1, &pipelineDesc, nullptr, &pipelineHandle);
-    if (res != VK_SUCCESS || !pipelineHandle)
+    if (res != VK_SUCCESS || !pipelineHandle) {
+        if (pipelineHandle) vkDestroyPipeline(device.handle(),pipelineHandle,nullptr);
+        vkDestroyPipelineLayout(device.handle(),layoutHandle,nullptr);
         throw LSFG::vulkan_error(res, "Failed to create compute pipeline");
+    }
 
     // store layout and pipeline in shared ptr
     this->layout = std::shared_ptr<VkPipelineLayout>(
         new VkPipelineLayout(layoutHandle),
         [dev = device.handle()](VkPipelineLayout* layout) {
             vkDestroyPipelineLayout(dev, *layout, nullptr);
+            delete layout;
         }
     );
     this->pipeline = std::shared_ptr<VkPipeline>(
         new VkPipeline(pipelineHandle),
         [dev = device.handle()](VkPipeline* pipeline) {
             vkDestroyPipeline(dev, *pipeline, nullptr);
+            delete pipeline;
         }
     );
 }

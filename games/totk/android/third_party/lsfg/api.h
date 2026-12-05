@@ -16,6 +16,26 @@ typedef struct {
 int totk_lsfg_initialize(PFN_vkGetInstanceProcAddr loader, VkInstance instance,
     VkPhysicalDevice physical, VkDevice device, VkQueue queue, uint32_t family,
     int null_descriptor, const char *dll, int performance, float flow, char error[256]);
+enum {
+    TOTK_LSFG_FEATURE_FLOAT16 = 1u,
+    TOTK_LSFG_FEATURE_STORAGE_EXTENDED_FORMATS = 2u,
+    TOTK_LSFG_FEATURE_STORAGE_WRITE_WITHOUT_FORMAT = 4u,
+    TOTK_LSFG_SET_FP16_SPIRV = 0,
+    TOTK_LSFG_SET_FP32_SPIRV = 1,
+    TOTK_LSFG_SET_DXBC = 2,
+};
+/* v2 prefers the dll's native SPIR-V; the feature bits MUST describe features
+ * enabled at game VkDevice creation. prefer_fp16=0 selects FP32. Unsupported
+ * sets fall back as a whole, FP16 -> FP32 -> translated DXBC. No disk cache.
+ * The v1 entry point above retains its original translated-DXBC behavior. */
+int totk_lsfg_initialize_v2(PFN_vkGetInstanceProcAddr loader, VkInstance instance,
+    VkPhysicalDevice physical, VkDevice device, VkQueue queue, uint32_t family,
+    int null_descriptor, const char *dll, int performance, float flow,
+    uint32_t enabled_features, int prefer_fp16, char error[256]);
+/* -1 before initialization, otherwise TOTK_LSFG_SET_*. The first context may
+ * demote a shader set when the driver rejects pipeline compilation. Query again
+ * after creating it. diagnostic is optional, includes active set and reason. */
+int totk_lsfg_shader_set(char diagnostic[256]);
 int totk_lsfg_context(totk_lsfg_image previous, totk_lsfg_image current,
     totk_lsfg_image output, uint32_t width, uint32_t height, int32_t *context, char error[256]);
 int totk_lsfg_rebind(int32_t context, totk_lsfg_image previous, totk_lsfg_image current, char error[256]);

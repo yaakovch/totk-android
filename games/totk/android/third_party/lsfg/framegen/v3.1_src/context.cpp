@@ -464,10 +464,15 @@ void Context::recordPairCommands(Vulkan& vk, const Core::CommandBuffer& buf,
     // Default-on constant-buffer refresh (TOTK_LSFG_UBO_REFRESH=0 opts out): GPU
     // re-write of the pooled and pass-owned phase creation bytes, inside the
     // first timed pass so its cost is part of the LSFG GPU time.
-    if (Core::uboRefreshEnabled()) {
+    const bool refresh=Core::uboRefreshEnabled();
+    if (refresh) {
         vk.resources.recordRefresh(buf);
         generate.recordRefresh(buf);
     }
+    // Beta also borrows the pool's .5/no-first-iteration uniform and must keep
+    // its fixed value. Restore it before preprocessing if the general refresh
+    // is disabled, including after a previous pair's non-midpoint phase.
+    if (!refresh) vk.resources.recordPhase(buf,.5f);
 #ifdef __ANDROID__
     auto external = [&](bool acquire) {
         std::array<Core::Image*, 3> images = transport ?
@@ -535,6 +540,10 @@ void Context::recordPairCommands(Vulkan& vk, const Core::CommandBuffer& buf,
     // Pair contexts bind beta's missing pre-previous history to the older
     // frame. Do not run beta until both actual feature histories are ready.
     beta.Dispatch(buf,1); stamp();
+    // Gamma/delta depend on interpolation phase too, not only Generate's final
+    // blend. They share a uniform with Beta, so publish the requested phase
+    // only AFTER Beta's reads, with command-owned updates and dependencies.
+    if (timestamp!=.5f) vk.resources.recordPhase(buf,timestamp);
     for (size_t i = 0; i < 7; ++i) {
         gamma.at(i).Dispatch(buf, 1, 0); stamp();
         if (i >= 4) { delta.at(i - 4).Dispatch(buf, 1, 0); stamp(); }

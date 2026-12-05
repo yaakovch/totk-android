@@ -13,11 +13,14 @@ using namespace LSFG::Core;
 
 DescriptorPool::DescriptorPool(const Core::Device& device) {
     // create descriptor pool
-    const std::array<VkDescriptorPoolSize, 4> pools{{ // arbitrary limits
-        { .type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 4096 },
-        { .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 4096 },
-        { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 4096 },
-        { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 4096 }
+    // The adaptive presenter can retain nine output-slot-owned contexts.
+    // Quality uses842 sampled-image descriptors per context, so the old4096
+    // pool exhausted on the fifth slot even with ample image memory remaining.
+    const std::array<VkDescriptorPoolSize, 4> pools{{
+        { .type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 8192 },
+        { .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 8192 },
+        { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 8192 },
+        { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 8192 }
     }};
     const VkDescriptorPoolCreateInfo desc{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
