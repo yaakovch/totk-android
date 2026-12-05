@@ -232,7 +232,7 @@ final class Strings {
             case "mako_quality": return "Performance uses a narrower motion search with less refinement. Quality spends more GPU time on motion estimation. "
                     + "These are Bloodframe's modes, not the unpublished official MAKO quality modes.";
             case "lsfg_flow": case "mako_flow": return "Scale of the scene used for motion analysis: 25%, 50%, 75% or 100% in each dimension. "
-                    + "The generated picture keeps the selected scene resolution. Lower scales cost less GPU time but can miss small objects and fast movement.";
+                    + "The output image size stays unchanged. Lower scales cost less GPU time but can miss small objects and fast movement.";
             case "lsfg_precision": return "Auto prefers the DLL's native FP16 shaders when the GPU supports them, then FP32. "
                     + "FP32 requests full precision. Older DLLs may need DXBC translation. The runtime reports the shader set it actually selected.";
             case "mako_precision": return "Auto uses FP16 for motion analysis when the GPU supports it, otherwise FP32. "
