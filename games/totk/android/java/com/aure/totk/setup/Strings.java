@@ -360,7 +360,9 @@ final class Strings {
                 : engine.equals("mako") ? "Experimental MAKO uses Bloodframe motion estimation and MAKO's learned blend. "
                 : "Qualcomm predicts later pictures. ";
         String delay = engine.equals("qcom") ? "" : "Interpolation adds one real-frame interval of latency. ";
-        return rate + headroom + backend + delay + "Requests 120 Hz; uses Handheld + Native HUD. GPU and scene limits can reduce output.";
+        String limit = !engine.equals("qcom") && settings.adaptiveFrameGeneration()
+                ? "Up to 4× the real frame rate; 120 fps needs at least 30 real fps. " : "";
+        return rate + headroom + backend + delay + limit + "Requests 120 Hz; uses Handheld + Native HUD. GPU and scene limits can reduce output.";
     }
     static String upscalerName(String value) { return value.equals("fsr") ? "FSR 1" : value.equals("sgsr") ? "Snapdragon GSR" : "Off"; }
     static String languageName(String code) {

@@ -2,11 +2,12 @@
 
 ## Status — 2026-12-05
 
-**Thor verification is pending: the device is offline. No new package from this
-implementation has been installed on the Thor.** Host results below do not
+**Thor testing has resumed with baseline candidate `c59810d`.** Source changes
+made after that candidate, including the readiness, capacity and neural workload
+fixes below, require a new device build and verification. Host results do not
 establish Android driver compatibility, gameplay quality, sustained output rate,
-or physical scanout. Record the final APK identity, hash, build checks and later
-device results separately; an available APK is not a device pass.
+or physical scanout. Record the final APK identity, hash, build checks and device
+results separately; an available APK is not a device pass.
 
 The existing [FG Lab packaging guide](fg-lab-build.md) and
 [fg.2 Thor findings](thor-frame-generation.md) provide background. Their earlier
@@ -54,6 +55,20 @@ clocks, and cannot produce 120 displayed pictures on a 60 Hz screen. Targets suc
 as 73 or 90 have uneven cadence on a fixed 120 Hz display. Scene eligibility,
 GPU budget, source readiness and child deadlines may reduce output.
 
+Both neural engines generate **at most three pictures per real frame**, including
+Adaptive: at most 4× the real frame rate. Below 30 real fps, a 120 fps target is
+unreachable even before GPU, display and deadline limits. The neural workload
+policy may reduce the child count further before selecting phases; a fixed 4×
+profile remains an upper limit. Qualcomm keeps its existing adaptive count policy.
+
+Neural 4× admits nine presentation buffers within the existing nine-slot allocation
+bound. A reachable overlap consists of three compositor-owned pictures, one prior
+child held by the presenter, both real pair members, and three new children.
+Default neural 2×/3× retain seven/eight slots; neural Adaptive reserves up to nine.
+This does not increase transaction capacity, change source-history count or free
+pixels before GPU/compositor retirement. Allocations remain lazy; prolonged
+backpressure can still cause work to be forfeited.
+
 Adaptive retains the existing **30 ms full-interval GPU ceiling**. Its 60 real
 fps setting is a maximum, not a promise to preserve 60 real fps while adding
 model work. Prioritizing the output target can reduce the real frame rate; this
@@ -100,13 +115,15 @@ Actual picker/provider behavior remains a device check.
 | [Settings tests](../tests/test_android_settings.py), [session tests](../tests/test_android_game_settings.py), [setup controls](../tests/test_android_setup_controls.py) | Executed host Java checks for profile ownership, every integer target's labels/storage, selected/inactive engine environment, tuning, preservation and session identity. No Android visual evidence. |
 | [Asset tests](../tests/test_android_frame_generation_assets.py) | Host transaction, malformed-input and manifest checks; transaction fixtures use synthetic inputs. A separate production-manifest import of the five real pinned MAKO files also passed. No SAF provider evidence. |
 | [Neural policy test](../tests/test_framegen_neural_policy.py) | Passed executable C checks of retained order, phase bounds, epoch/window/gap transitions, complete sibling cost, invalid samples and overload refusal. GPU costs and identities are deterministic fixtures. |
+| [Presenter arbitration test](../tests/test_framegen_adaptive_publication.py), [neural capacity test](../tests/test_framegen_neural_capacity.py) | Execute production metadata/decision and pool-selection/allocation code. A current source may complete after its retained predecessor's deadline but must meet the child's unchanged deadline. The ownership fixture reproduces an eight-slot neural child refusal and nine-slot admission while preserving release guards. Scalar fixtures, not Android timing or FPS evidence. |
 | [LSFG backend README](../games/totk/android/third_party/lsfg/README.md) and [MAKO backend README](../games/totk/android/third_party/mako/README.md) | Backend provenance, executed host fixtures and their limitations. Keep real-model shader tests distinct from DLL-free/mock interface tests. Neither is Thor qualification. |
 
-## Pending Thor matrix
+## Final-candidate Thor matrix
 
 Use a reproducible moving camera scene plus a demanding scene. Capture the launch
 configuration, device/driver, effective display mode, engine/model identity,
-temperature/power mode, and the exact APK for each run. All rows are **pending**.
+temperature/power mode, and the exact APK for each run. These are final-candidate
+verification gates; baseline observations do not mark later source fixes passed.
 
 | Area | Required cases | Pass condition |
 | --- | --- | --- |
@@ -117,7 +134,7 @@ temperature/power mode, and the exact APK for each run. All rows are **pending**
 | Picker and imports | DLL; both MAKO layouts; bad hash/missing file; cancel; provider failure; activity recreation; replacement/removal | Correct request/engine, actionable error, last good assets preserved, private copy survives restart |
 | UI/session | Touch and controller, every row/value, defaults, tab focus, restart/resume comparison | No clipping/overlap or lost settings; running session stays immutable until restart |
 | Lifecycle/pressure | First pair, loading/menu, cut, pause/resume, window/display change, below-25-fps scene, buffer pressure | Monotonic image order, real-only recovery, no stale cross-epoch child or permanently busy slot |
-| Timing/budget | Stable 30→60/90/120, 60→120 where affordable, overload and missed deadlines | Exact current-interval cost includes all siblings; late/refused pictures are retired, not displayed later |
+| Timing/budget | Stable 30→60/90/120, 60→120 where affordable, neural Adaptive below 30 real fps, overload and missed deadlines | At most three neural children, GPU work includes all siblings, and output may remain below target; late/refused pictures are retired, not displayed later |
 
 Run the 16 tuning combinations at one stable output profile; use the default
 tuning for the rate sweep. Verify all integer target entries with the host test

@@ -635,6 +635,21 @@ class SettingsTests(unittest.TestCase):
                     inactive = 'TOTK_MAKO_' if engine == 'lsfg' else 'TOTK_LSFG_'
                     self.assertFalse(any(k.startswith(inactive) for k in body))
 
+    def test_neural_adaptive_explains_maximum_multiplier_without_changing_qcom(self):
+        limit = 'Up to 4× the real frame rate; 120 fps needs at least 30 real fps.'
+        for engine in ('qcom', 'lsfg', 'mako'):
+            for target in (30, 59, 73, 90, 119, 120):
+                with self.subTest(engine=engine, target=target):
+                    result = self.run_probe(f'output frame_gen=adaptive frame_gen_engine={engine} '
+                                            f'frame_gen_target={target}')[0].split('|')
+                    explanation = result[4]
+                    self.assertEqual(limit in explanation, engine != 'qcom')
+                    self.assertIn(f'toward {target} total fps', explanation)
+                    self.assertIn('GPU and scene limits can reduce output.', explanation)
+            for fixed in ('off', 'on', 'qcom2x', 'qcom3x', 'qcom4x'):
+                explanation = self.run_probe(f'output frame_gen={fixed} frame_gen_engine={engine}')[0].split('|')[4]
+                self.assertNotIn(limit, explanation)
+
     def test_model_quality_flow_and_precision_apply_only_to_selected_engine(self):
         for engine in ('lsfg', 'mako'):
             other = 'mako' if engine == 'lsfg' else 'lsfg'
