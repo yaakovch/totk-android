@@ -32,7 +32,8 @@ class AdaptivePublication(unittest.TestCase):
         source = (GFX / 'vk_draw.c').read_text()
         functions = '\n'.join(function(source, n) for n in (
             'pres_adaptive_job', 'pres_slots_ready_real_locked', 'pres_early_release_locked',
-            'pres_output_timeline_current_locked', 'pres_adaptive_decide_locked', 'pres_queue_locked'))
+            'pres_output_timeline_current_locked', 'pres_adaptive_decide_locked', 'pres_queue_locked',
+            'pres_generated_source_timeline'))
         probe = r'''#define __ANDROID__ 1
 #define TOTK_ANDROID_APP 1
 #include <stdint.h>
@@ -257,11 +258,101 @@ static int output_api(void) {
     CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
     return 0;
 }
+/* Neural source N+1 can complete after retained REAL N's API deadline without
+ * missing the immutable generated child's deadline. Exercise the production
+ * metadata association AND presenter arbitration, not a parallel policy mock. */
+static int neural_source_deadline(void) {
+    const uint64_t period=8333333, real_deadline=BASE+10500000;
+    for (unsigned child=1;child<=3;child++) {
+        setup(0,0,0);g_pres_qt=0;
+        pres_buf parent={.desired_ns=BASE+20000000,.frame=10,.adaptive_epoch=7,
+            .generation=3,.refresh_ns=period,.fence=5,.source_fence=6,
+            .output_timeline=1,.output_clock_generation=4,.zero=1,.timeline_display=0,
+            .timeline_role=RUNTIME_PRESENT_TIMELINE_REAL,
+            .display_timeline={BASE+20000000,real_deadline,100}};
+        runtime_present_timeline_entry immutable={
+            parent.desired_ns+child*period,real_deadline+child*period,100+child};
+        const uint64_t deadline=immutable.deadline_ns,release=deadline-1000000;
+        pres_buf *b=&g_pres[0];
+        b->adaptive_slots=0;b->zero=1;b->refresh_ns=period;
+        b->timeline_role=RUNTIME_PRESENT_TIMELINE_GENERATED;
+        b->display_timeline=immutable;b->desired_ns=immutable.expected_ns;
+        b->adaptive_release_ns=release;
+        fixture_clock=(runtime_present_timelines){.generation=4,.refresh_ns=period,.count=1,
+            .frame_ns=release-1000000,.sampled_ns=release-500000,.entries={immutable}};
+
+        /* The older immutable REAL requires only its own GPU pixels. Holding
+         * N+1's buffer must not hold N until N+1 completes. */
+        ready[5]=real_deadline-1000000;ready[6]=0;now=real_deadline-1;
+        CHECK(!runtime_present_pair_wait_required(parent.timeline_role,0,1));
+        CHECK(runtime_present_pair_wait_required(b->timeline_role,1,1));
+        CHECK(pres_adaptive_decide_locked(&parent)==FG_ADAPTIVE_PRESENT_APPLY);
+        fg_adaptive_present_committed(&g_adaptive_publication,pres_adaptive_job(&parent));
+
+        ready[6]=real_deadline+1000000;ready[1]=deadline-2000000;now=release;
+        pres_generated_source_timeline(b,&parent,&immutable,0);
+        CHECK(b->source_fence==6 && b->output_source_deadline_ns==real_deadline);
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED); /* old association */
+        pres_generated_source_timeline(b,&parent,&immutable,1);
+        CHECK(b->source_fence==6 && b->output_source_deadline_ns==deadline);
+        CHECK(b->output_timeline==1 && b->output_clock_generation==4 && b->timeline_display==0);
+        CHECK(!memcmp(&b->display_timeline,&immutable,sizeof immutable));
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_APPLY);
+        now=release-1;
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_WAIT);
+        now=release;
+        /* Missing source/output, equality at either completion deadline and
+         * expired publication remain failures. No inferred ready timestamp. */
+        ready[6]=0;CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+        ready[6]=deadline;CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+        ready[6]=real_deadline+1000000;ready[1]=0;
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+        ready[1]=deadline;CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+        ready[1]=deadline-2000000;now=deadline;
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_EXPIRED);now=release;
+        pres_generated_source_timeline(b,&parent,NULL,1);
+        CHECK(!b->output_source_deadline_ns);
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+        pres_generated_source_timeline(b,&parent,&immutable,1);
+
+        /* Exact immutable tuple, epoch and display identity still govern. */
+        fixture_clock.generation++;
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+        fixture_clock.generation--;g_win_display_id=1;
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+        g_win_display_id=0;b->adaptive_epoch++;
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+        b->adaptive_epoch--;b->generation++;
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_WINDOW);b->generation--;
+
+        /* Later REAL N+1 is the endpoint: if scheduled no later than GEN it
+         * still wins. If it belongs after GEN, chronological GEN remains valid. */
+        g_pres_qt=1;g_pres_q[0]=1;
+        g_pres[1].adaptive_slots=0;g_pres[1].desired_ns=b->desired_ns;ready[3]=0;
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_YIELD);
+        ready[3]=now-1;
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+        g_pres[1].desired_ns+=period;
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_APPLY);
+        g_pres_qt=0;
+        g_adaptive_publication.latest_real=11;
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_SUPPRESSED);
+        g_adaptive_publication.latest_real=10;g_adaptive_publication.last_slot=b->desired_ns;
+        CHECK(pres_adaptive_decide_locked(b)==FG_ADAPTIVE_PRESENT_ORDER);
+        CHECK(!memcmp(&b->display_timeline,&immutable,sizeof immutable));
+
+        /* Predictive source uses its own real fence and original deadline. */
+        parent.source_fence=0;pres_generated_source_timeline(b,&parent,&immutable,0);
+        CHECK(b->source_fence==5 && b->output_source_deadline_ns==real_deadline);
+    }
+    return 0;
+}
 int main(void) {
     for (latch_on=0;latch_on<2;latch_on++) if (scenarios()) return 1;
     latch_on=0;
     if (lattice()) return 1;
     if (output_api()) return 1;
+    if (neural_source_deadline()) return 1;
     printf("publication integration: %u checks\n",checks);return 0;
 }
 '''

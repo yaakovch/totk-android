@@ -7781,7 +7781,7 @@ static void pres_child_expire(pres_buf *b, framegen_child_reason reason) {
     if (b->generated && fg_status_selected() &&
             atomic_fetch_add_explicit(&g_fg_status_expiry_samples,1,memory_order_relaxed)<4) {
         runtime_fps_adaptive_frame current=runtime_fps_adaptive_snapshot();
-        FG_STATUS_LOG("[framegen-expiry-sample] source=%llu output=%u reason=%u adaptive_epoch=%llu current_epoch=%llu generated=%d interpolated=%d completion_result=%u target_ns=%llu record_done_ns=%llu enqueue_ns=%llu pickup_ns=%llu source_ready_ns=%llu output_ready_ns=%llu decision_ns=%llu queue_depth=%u; readiness is CPU fence publication, not GPU execution or scanout",
+        FG_STATUS_LOG("[framegen-expiry-sample] source=%llu output=%u reason=%u adaptive_epoch=%llu current_epoch=%llu generated=%d interpolated=%d completion_result=%u target_ns=%llu record_done_ns=%llu enqueue_ns=%llu pickup_ns=%llu source_ready_ns=%llu output_ready_ns=%llu source_deadline_ns=%llu child_deadline_ns=%llu decision_ns=%llu queue_depth=%u; readiness is CPU fence publication, not GPU execution or scanout; output refusal includes clock/readiness/order suppression, not only a newer real",
             (unsigned long long)b->frame,(unsigned)(b-g_pres),(unsigned)reason,
             (unsigned long long)b->adaptive_epoch,(unsigned long long)current.epoch,
             b->generated,b->interpolated,b->job.completion_result,
@@ -7789,6 +7789,8 @@ static void pres_child_expire(pres_buf *b, framegen_child_reason reason) {
             (unsigned long long)b->enqueue_ns,(unsigned long long)b->dequeue_ns,
             (unsigned long long)vk_present_ready_ns(b->source_fence),
             (unsigned long long)vk_present_ready_ns(b->fence),
+            (unsigned long long)b->output_source_deadline_ns,
+            (unsigned long long)b->display_timeline.deadline_ns,
             (unsigned long long)host_now_ns(),b->queue_depth);
     }
     if (b->adaptive_epoch) {
@@ -9932,6 +9934,21 @@ static void pres_sibling_report(const pres_sibling_receipt *r, uint64_t frame,
         (unsigned long long)(now>=start ? now-start:0));
 }
 
+/* A retained neural pair displays N before interpolating toward N+1. N owns
+ * its already-complete pixels; N+1 is needed by the generated child, not by
+ * N's earlier API deadline. Keep both source and output completion mandatory
+ * before this child's unchanged deadline. Predictive/legacy associations keep
+ * their existing real deadline; an absent neural child timeline fails closed. */
+static void pres_generated_source_timeline(pres_buf *b,const pres_buf *real,
+        const runtime_present_timeline_entry *child,int retained_neural) {
+    b->source_fence=real->source_fence ? real->source_fence : real->fence;
+    b->output_timeline=real->output_timeline;
+    b->output_clock_generation=real->output_clock_generation;
+    b->output_source_deadline_ns=retained_neural ? (child ? child->deadline_ns : 0) :
+        real->display_timeline.deadline_ns;
+    b->timeline_display=real->timeline_display;
+}
+
 /* Synthetic output is a child of an immutable real reservation, never another
  * guest present/acquire or a second advancement of the real display lattice. */
 static void present_generated(const tex_t *t, vk_tex *x, int srgb, const pres_buf *real,
@@ -10075,15 +10092,11 @@ generated_enqueue:
     vk_present_job_begin(&b->job); /* generated jobs bypass pres_enqueue */
     b->generation=real->generation; b->desired_ns=b->copy_open_ns=midpoint;
     b->refresh_ns=real->refresh_ns; b->interval=1;
-    b->source_fence=real->source_fence ? real->source_fence : real->fence;
+    pres_generated_source_timeline(b,real,timeline,vk_fg_neural_requested());
     if (g_pres_timeline) {
         b->timeline_role=timeline && timeline->expected_ns ? RUNTIME_PRESENT_TIMELINE_GENERATED:0;
         if (b->timeline_role) b->display_timeline=*timeline;
     }
-    b->output_timeline=real->output_timeline;
-    b->output_clock_generation=real->output_clock_generation;
-    b->output_source_deadline_ns=real->display_timeline.deadline_ns;
-    b->timeline_display=real->timeline_display;
     b->source_slot=real->desired_ns; b->generated=output_ok?1:2; b->prediction=(runtime_present_prediction){0};
     b->discard=0;
     b->adaptive_epoch=real->adaptive_epoch;
@@ -10702,7 +10715,7 @@ enqueue:
         }
         if (g_adaptive_stats.real==300) {
             double seconds=(g_adaptive_stats.last_ns-g_adaptive_stats.first_ns)/1e9;
-            FG_STATUS_LOG("[adaptive] last300-real fps=%.3f generated=%llu fraction=%.4f phase=[%llu,%llu,%llu,%llu] states warmup=%llu active=%llu passthrough=%llu scene=%llu floor=%llu stale=%llu clock=%llu horizon=%llu shown=%llu missed=%llu real-won=%llu generator-refused=%llu (app slots, not SF scanout)",
+            FG_STATUS_LOG("[adaptive] last300-real fps=%.3f generated=%llu fraction=%.4f phase=[%llu,%llu,%llu,%llu] states warmup=%llu active=%llu passthrough=%llu scene=%llu floor=%llu stale=%llu clock=%llu horizon=%llu shown=%llu missed=%llu real-won=%llu generator-refused=%llu (app slots, not SF scanout; real-won also counts source readiness, clock and epoch suppression)",
                 seconds>0?299/seconds:0,(unsigned long long)g_adaptive_stats.generated,
                 (double)g_adaptive_stats.generated/(300+g_adaptive_stats.generated),
                 (unsigned long long)g_adaptive_stats.phase[0],(unsigned long long)g_adaptive_stats.phase[1],
