@@ -178,7 +178,7 @@ final class Strings {
         switch (key) {
             case "frame_output": return "Choose the game rate and generation together";
             case "frame_rate": return "Unlimited varies; best with a high-refresh screen, but may run hotter and use more battery.";
-            case "frame_gen": return "Original interpolation or experimental Thor generation";
+            case "frame_gen": return "Original interpolation or the selected generation engine";
             case "frame_gen_target": return "Real + generated frames · 30–120 fps · adjust by one";
             case "frame_gen_engine": return "Configure and import files in the Generation tab";
             case "lsfg_quality": return "Performance uses a lighter LSFG model";
@@ -218,13 +218,14 @@ final class Strings {
                     + "Unlimited lets the frame rate vary up to the game clock's 120 fps safety ceiling. It may run hotter and use more battery, "
                     + "and is best with a high-refresh screen. The app requests the display's highest supported refresh rate; Android may keep a lower mode.";
             case "frame_gen": return "1× turns generation off. Original 2× keeps the existing 30 → 60 interpolation. "
-                    + "Thor 2×, 3× and 4× aim for 60, 90 and 120 output fps with a 30 fps game cap. "
+                    + "2×, 3× and 4× aim for 60, 90 and 120 output fps with a 30 fps game cap. "
                     + "Adaptive lets the game run up to 60 fps and fills available display slots toward your target. "
                     + "Choose Qualcomm, Lossless Scaling or experimental MAKO in Generation engine. "
                     + "They request 120 Hz, use Handheld and Native HUD, and skip generated frames when the GPU or scene cannot support them. "
                     + "Targets are ceilings, not guaranteed delivered rates. 90 fps is uneven on a 120 Hz panel.";
             case "frame_gen_engine": return "Choose the generator used by 2×, 3×, 4× and Adaptive. Qualcomm predicts later pictures; "
-                    + "Lossless Scaling and MAKO interpolate between real pictures. Native profiles keep generation off, and Original 2× keeps its camera-based engine. "
+                    + "Lossless Scaling and MAKO interpolate between real pictures, adding one real-frame interval of latency. "
+                    + "Native profiles keep generation off, and Original 2× keeps its camera-based engine. "
                     + "Your choice is retained when it is inactive.";
             case "lsfg_quality": return "Performance selects LSFG's lighter model. Quality uses the full model and costs more GPU time. "
                     + "A slower model can reduce both the real and generated frame rates. Changes apply when the game restarts.";
@@ -286,19 +287,19 @@ final class Strings {
                     case "native60": return "Native 60 fps";
                     case "nativeunlimited": return "Native unlimited";
                     case "on": return "60 fps · Original 2×";
-                    case "qcom2x": return "60 fps · Thor 2×";
-                    case "qcom3x": return "90 fps · Thor 3×";
-                    case "qcom4x": return "120 fps · Thor 4×";
+                    case "qcom2x": return "60 fps · 2×";
+                    case "qcom3x": return "90 fps · 3×";
+                    case "qcom4x": return "120 fps · 4×";
                     default: return "Adaptive";
                 }
             case "frame_rate": return value.equals("unlimited") ? "Unlimited" : value + " fps";
             case "frame_gen":
                 switch (value) {
                     case "on": return "2× Original";
-                    case "qcom2x": return "2× Thor";
-                    case "qcom3x": return "3× Thor";
-                    case "qcom4x": return "4× Thor";
-                    case "adaptive": return "Adaptive Thor";
+                    case "qcom2x": return "2×";
+                    case "qcom3x": return "3×";
+                    case "qcom4x": return "4×";
+                    case "adaptive": return "Adaptive";
                     default: return "1× / Off";
                 }
             case "frame_gen_target": return value + " fps";
@@ -358,7 +359,8 @@ final class Strings {
         String backend = engine.equals("lsfg") ? "Lossless Scaling interpolation uses your imported DLL. "
                 : engine.equals("mako") ? "Experimental MAKO uses Bloodframe motion estimation and MAKO's learned blend. "
                 : "Qualcomm predicts later pictures. ";
-        return rate + headroom + backend + "Requests 120 Hz; uses Handheld + Native HUD. GPU and scene limits can reduce output.";
+        String delay = engine.equals("qcom") ? "" : "Interpolation adds one real-frame interval of latency. ";
+        return rate + headroom + backend + delay + "Requests 120 Hz; uses Handheld + Native HUD. GPU and scene limits can reduce output.";
     }
     static String upscalerName(String value) { return value.equals("fsr") ? "FSR 1" : value.equals("sgsr") ? "Snapdragon GSR" : "Off"; }
     static String languageName(String code) {

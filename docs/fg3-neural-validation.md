@@ -54,6 +54,14 @@ clocks, and cannot produce 120 displayed pictures on a 60 Hz screen. Targets suc
 as 73 or 90 have uneven cadence on a fixed 120 Hz display. Scene eligibility,
 GPU budget, source readiness and child deadlines may reduce output.
 
+Adaptive retains the existing **30 ms full-interval GPU ceiling**. Its 60 real
+fps setting is a maximum, not a promise to preserve 60 real fps while adding
+model work. Prioritizing the output target can reduce the real frame rate; this
+tradeoff must be measured alongside output cadence and input latency. A separate
+strict 15 ms policy would prevent that tradeoff but would also refuse generation
+when the real GPU work alone exceeds 15 ms. This candidate keeps the existing
+policy while requiring complete measured costs for every generated sibling.
+
 ## Tuning and asset contract
 
 Both optional engines save independent controls: Performance/Quality, flow scale
