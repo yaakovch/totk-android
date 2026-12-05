@@ -218,6 +218,10 @@ void vk_fg_frame_end(uint64_t fence);
    Synthetic-only ticket ranges are tagged separately to avoid double counting. */
 void vk_fg_gpu_sample(uint64_t ticket, double ms, int valid);
 void vk_fg_synthetic_range(uint64_t first, uint64_t last);
+/* Neural counts are selected before timeline phases; successful exact submit
+   ranges teach first-analysis versus reused-analysis cost for future plans. */
+unsigned vk_fg_neural_budget_children(unsigned requested);
+void vk_fg_neural_budget_submitted(unsigned slot,uint64_t first,uint64_t last,int fresh);
 /* Immutable real-present identity and observed AHB present-fence feedback.
    Missing fences never become lateness; timestamps are not hardware scanout. */
 uint64_t vk_fg_real_frame_id(void);

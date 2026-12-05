@@ -9990,6 +9990,7 @@ static void present_generated(const tex_t *t, vk_tex *x, int srgb, const pres_bu
     VkCommandBuffer cb;
     vk_post_output generated;
     vk_fg_generation *prepared=NULL;
+    uint64_t neural_first_ticket=0;
     if (prepare_slots) {
         vk_fg_generation_stamp stamp={real->framegen_real,real->adaptive_epoch};
         prepared=vk_fg_generation_prepare((unsigned)i,fw,fh,srgb,&stamp);
@@ -10000,6 +10001,7 @@ static void present_generated(const tex_t *t, vk_tex *x, int srgb, const pres_bu
         cb=vk_fg_generation_prepare_cb(prepared);
     } else {
         cb=vk_cb(); vk_barrier_all(cb);
+        if (vk_fg_neural_requested()) neural_first_ticket=mtl_last_fence()+1;
         if (!vk_fg_generate_phase(cb,(unsigned)i,fw,fh,srgb,phase,&generated)) {
             if (diagnose) g_fg_admission.generator_refused++;
             return;
@@ -10133,7 +10135,11 @@ generated_enqueue:
     vk_fg_diag_dump((unsigned)i);
     if (g_pres_trace || g_pres_slot_diag || g_pres_timeline || g_fg_job_trace || fg_status_selected()) b->record_done_ns=host_now_ns();
     b->fence=vk_submit_now();
-    if (vk_fg_neural_requested()) vk_fg_neural_submitted((unsigned)i,b->fence);
+    if (vk_fg_neural_requested()) {
+        vk_fg_neural_submitted((unsigned)i,b->fence);
+        vk_fg_neural_budget_submitted((unsigned)i,neural_first_ticket,b->fence,
+            vk_fg_neural_analysis_fresh((unsigned)i));
+    }
 #ifdef __ANDROID__
     if (b->zero && b->fence) g_ahb[i].foreign=1;
 #endif
@@ -10662,6 +10668,7 @@ enqueue:
         unsigned max_children=runtime_fps_adaptive_max_children();
         if (planned>max_children) planned=max_children; /* Unused grants are forfeited. */
         if (neural && (!neural_pair || !vk_fg_neural_active())) planned=0;
+        if (neural) planned=vk_fg_neural_budget_children(planned);
         g_adaptive_stats.refused[state]++;
         g_adaptive_stats.real++;
         if (!g_adaptive_stats.first_ns) g_adaptive_stats.first_ns=stamp.anchor_ns;
@@ -10739,6 +10746,7 @@ enqueue:
             memset(g_adaptive_stats.phase,0,sizeof g_adaptive_stats.phase);
             memset(g_adaptive_stats.refused,0,sizeof g_adaptive_stats.refused);
         }
+        if (neural) vk_fg_neural_pair_end();
         if (adaptive_lease) (void)vk_replay_lease_end(adaptive_lease,0);
         return;
     }

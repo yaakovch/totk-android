@@ -66,9 +66,11 @@ PRELUDE = r'''
 #include "framegen_dispatch_trace.h"
 #include "framegen_qcom_policy.h"
 #include "framegen_budget_lsfg.h"
+#include "framegen_budget_neural.h"
 #include "framegen_budget_external.h"
 static struct {
     int budget_override; fg_budget_policy budget; fg_qcom_prepared_policy prepared_budget;
+    fg_neural_budget_policy neural_budget;
     fg_budget_decision budget_pre; uint64_t budget_frame,budget_pre_frame,budget_reserved_frame;
     uint64_t budget_pre_skips[2],budget_skips;
     uint64_t adaptive_budget_frames[FG_BUDGET_FRAMES];
@@ -82,6 +84,7 @@ static struct {const char *mode,*engine,*slots,*target,*cap,*prepared;} env;
 static int vk_fg_adaptive(void) {return adaptive;}
 static int vk_fg_interpolating(void) {return interpolating;}
 static int vk_fg_lsfg_active(void) {return lsfg;}
+static int vk_fg_neural_requested(void) {return 0;}
 int runtime_android_output_timeline_active(void) {assert(!locked);api_reads++;return api_active;}
 static char *fixture_getenv(const char *key) {
     assert(!locked);

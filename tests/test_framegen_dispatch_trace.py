@@ -41,6 +41,7 @@ FIXTURE = r'''
 #include "framegen_dispatch_trace.h"
 #include "framegen_qcom_policy.h"
 #include "framegen_budget_lsfg.h"
+#include "framegen_budget_neural.h"
 #define FG_OUTPUTS 4
 #define SOURCES 4
 #define VK_PRESENT_SLOT_CAPACITY 4
@@ -94,6 +95,7 @@ typedef struct { unsigned source,previous,profile_mask; int profile_copy_started
 static struct {
     _Atomic unsigned job_trace;
     int budget_override; fg_budget_policy budget; fg_qcom_prepared_policy prepared_budget;
+    fg_neural_budget_policy neural_budget;
     fg_budget_decision budget_pre; uint64_t budget_frame,budget_pre_frame,budget_reserved_frame;
     uint64_t budget_pre_skips[2],budget_skips,passes[4],recorded,output_budget_frame[FG_OUTPUTS];
     uint64_t adaptive_budget_frames[FG_BUDGET_FRAMES],adaptive_budget_admits,
@@ -172,6 +174,7 @@ static uint64_t monotonic_ns(void) { return now+10; }
 static int vk_fg_enabled(void) { record("enabled"); return !is("framegen-disabled"); }
 static int vk_fg_interpolating(void) { record("interpolating"); return 1; }
 static int vk_fg_lsfg_active(void) { record("lsfg-active"); return 0; }
+static int vk_fg_neural_requested(void) { return 0; }
 static int vk_fg_adaptive(void) { record("adaptive"); return 1; }
 /* TOTK_FG_ADAPTIVE_BUDGET is off here; test_framegen_adaptive_budget.py owns it. */
 static int fg_adaptive_budget(void) { record("adaptive-budget"); return 0; }

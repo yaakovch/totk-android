@@ -7,6 +7,7 @@
 #include "../../runtime/present_clock.h"
 #include "framegen_math.h"
 #include "framegen_budget.h"
+#include "framegen_budget_neural.h"
 #include "vk_framegen_spv.h"
 #include "vk_framegen_qcom_spv.h"
 #include "vk_present_slots.h"
@@ -244,6 +245,7 @@ static struct {
     double budget_ms, unknown_limit;
     int budget_override;
     fg_budget_policy budget;
+    fg_neural_budget_policy neural_budget; /* Exact child receipts; fg_stats_mu. */
     fg_qcom_prepared_policy prepared_budget; /* fg_stats_mu; predictive admission/immutable actual audit */
     uint64_t budget_frame, output_budget_frame[FG_OUTPUTS], budget_pre_frame;
     fg_budget_decision budget_pre, budget_last;
@@ -1271,6 +1273,7 @@ void vk_fg_gpu_sample(uint64_t ticket, double ms, int valid) {
     pthread_mutex_lock(&fg_stats_mu);
     if (FQ.budget_enabled) fg_budget_external_sample(&F.budget,&FQ.budget,ticket,ms,valid);
     else fg_budget_sample(&F.budget,ticket,ms,valid);
+    if (vk_fg_neural_requested()) fg_neural_budget_audit(&F.budget,&F.neural_budget);
     fg_prepared_budget_audit();
     pthread_mutex_unlock(&fg_stats_mu);
 }
@@ -1278,6 +1281,44 @@ void vk_fg_synthetic_range(uint64_t first, uint64_t last) {
     if (!vk_fg_enabled() || !vk_fg_interpolating()) return;
     pthread_mutex_lock(&fg_stats_mu);
     fg_budget_synthetic(&F.budget,first,last);
+    pthread_mutex_unlock(&fg_stats_mu);
+}
+unsigned vk_fg_neural_budget_children(unsigned requested) {
+    if (!vk_fg_neural_requested()) return requested;
+    if (F.budget_override) return requested>FG_NEURAL_BUDGET_CHILDREN ? FG_NEURAL_BUDGET_CHILDREN:requested;
+    pthread_mutex_lock(&fg_stats_mu);
+    uint64_t frame=F.budget_frame+1;
+    fg_neural_budget_audit(&F.budget,&F.neural_budget);
+    unsigned admitted=fg_neural_budget_plan(&F.budget,&F.neural_budget,frame,requested,
+        vk_fg_neural_requested()==VK_FG_NEURAL_MAKO);
+    F.budget_pre=F.neural_budget.decision; F.budget_pre_frame=frame;
+    if (requested && !admitted) {
+        F.budget_pre_skips[F.budget_pre.status==FG_BUDGET_OVERLOAD]++; F.budget_skips++;
+    }
+    static unsigned last_requested=~0u,last_admitted=~0u,last_reason=~0u;
+    static uint64_t last_log;
+    const fg_budget_decision *d=&F.neural_budget.decision;
+    if (requested!=last_requested || admitted!=last_admitted || d->reason!=last_reason ||
+            frame-last_log>=300) {
+        FG_STATUS_LOG("[framegen-neural-budget] frame=%llu requested-children=%u admitted-children=%u real-ms=%.3f fresh-child-ms=%.3f reused-child-ms=%.3f predicted-incremental-ms=%.3f predicted-total-ms=%.3f ceiling-ms=%.3f probe=%u reason=%s fresh-samples=%u reused-samples=%u; prediction only, completion requires full current actual interval",
+            (unsigned long long)frame,requested,admitted,d->real_ms,F.neural_budget.fresh_ms,
+            F.neural_budget.reused_ms,d->incremental_ms,d->total_ms,FG_BUDGET_TARGET_MS,
+            d->probe,fg_dispatch_budget_reason((int)d->reason),F.neural_budget.fresh_samples,F.neural_budget.reused_samples);
+        last_requested=requested; last_admitted=admitted; last_reason=d->reason; last_log=frame;
+    }
+    pthread_mutex_unlock(&fg_stats_mu);
+    return admitted;
+}
+void vk_fg_neural_budget_submitted(unsigned slot,uint64_t first,uint64_t last,int fresh) {
+    if (!vk_fg_neural_requested() || F.budget_override || slot>=FG_OUTPUTS) return;
+    pthread_mutex_lock(&fg_stats_mu);
+    uint64_t frame=F.output_budget_frame[slot];
+    if (!fg_neural_budget_charge(&F.budget,&F.neural_budget,frame,first,last,fresh)) {
+        /* Recorded work cannot disappear from either actual cost or history. */
+        F.budget.invalid_interval=1;
+        FG_STATUS_LOG("[framegen-neural-budget] invalid child receipt frame=%llu slot=%u tickets=%llu..%llu fresh=%d; current interval refused",
+            (unsigned long long)frame,slot,(unsigned long long)first,(unsigned long long)last,fresh);
+    } else F.budget_reserved_frame=frame;
     pthread_mutex_unlock(&fg_stats_mu);
 }
 void vk_fg_qcom_cost_begin(uint64_t frame) {
@@ -1373,6 +1414,12 @@ static void fg_dispatch_budget_observe(void) {
 }
 static int fg_budget_reserve_work(void) {
     if (!vk_fg_interpolating() || F.budget_override) return 1;
+    if (vk_fg_neural_requested()) {
+        pthread_mutex_lock(&fg_stats_mu);
+        int accepted=fg_neural_budget_can_start(&F.budget,&F.neural_budget,F.budget_frame+1);
+        pthread_mutex_unlock(&fg_stats_mu);
+        return accepted; /* Commit only after actual recording and submission. */
+    }
     int lsfg=vk_fg_lsfg_active();
     int stale=!lsfg && (fg_adaptive_budget() || fg_output_fixed4_budget());
     pthread_mutex_lock(&fg_stats_mu);
@@ -1399,6 +1446,13 @@ static int fg_budget_reserve_work(void) {
 }
 static int fg_budget_pre_admit(void) {
     if (!vk_fg_interpolating() || F.budget_override) return 1;
+    if (vk_fg_neural_requested()) {
+        pthread_mutex_lock(&fg_stats_mu);
+        int accepted=fg_neural_budget_can_start(&F.budget,&F.neural_budget,F.budget_frame+1);
+        if (!accepted) { F.budget_pre_skips[1]++; F.budget_skips++; }
+        pthread_mutex_unlock(&fg_stats_mu);
+        return accepted;
+    }
     int lsfg=vk_fg_lsfg_active();
     int stale=!lsfg && (fg_adaptive_budget() || fg_output_fixed4_budget());
     pthread_mutex_lock(&fg_stats_mu);
@@ -4014,6 +4068,7 @@ void vk_fg_frame_end(uint64_t fence) {
             fg_budget_external_seal(&F.budget,&FQ.budget,frame,fence);
         }
         else fg_budget_seal(&F.budget,++F.budget_frame,fence);
+        if (vk_fg_neural_requested()) fg_neural_budget_audit(&F.budget,&F.neural_budget);
         fg_prepared_budget_audit();
         pthread_mutex_unlock(&fg_stats_mu);
     }

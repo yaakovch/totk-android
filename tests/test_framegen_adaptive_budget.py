@@ -42,8 +42,10 @@ FIXTURE = r'''
 #include "framegen_dispatch_trace.h"
 #include "framegen_qcom_policy.h"
 #include "framegen_budget_lsfg.h"
+#include "framegen_budget_neural.h"
 static struct {
     int budget_override; fg_budget_policy budget; fg_qcom_prepared_policy prepared_budget;
+    fg_neural_budget_policy neural_budget;
     fg_budget_decision budget_pre; uint64_t budget_frame,budget_pre_frame,budget_reserved_frame;
     uint64_t budget_pre_skips[2],budget_skips;
     uint64_t adaptive_budget_frames[FG_BUDGET_FRAMES];
@@ -68,6 +70,7 @@ static void logging(const char *format,...) {
 #define LOGV(...) logging(__VA_ARGS__)
 static int vk_fg_interpolating(void) { return 1; }
 static int vk_fg_lsfg_active(void) { return lsfg; }
+static int vk_fg_neural_requested(void) { return 0; }
 static int vk_fg_adaptive(void) { return adaptive; }
 /* This existing prepared-policy fixture has no admitted Android output API. */
 static int fg_output_fixed4_budget(void) { return 0; }
