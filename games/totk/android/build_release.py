@@ -10,7 +10,7 @@
 
 What goes in (all built here, or fetched at pinned sources, except the two prebuilt inputs named below):
   - libtotk.so (the 1.4.3 runtime, android/Makefile VERSION=v143 DEV_BUILD=0) with libopus and libvpx (pinned sources),
-    libdl_android.so, libtotk_lsfg.so and the NDK's libc++_shared.so;
+    libdl_android.so, libtotk_lsfg.so, libtotk_mako.so and the NDK's libc++_shared.so;
   - libtotk_setup.so and libhactool.so (android/setup/setup.mk: the on-device setup, with capstone and hactool fetched at
     pinned commits by android/setup/*/deps.py);
   - libtotk_xlate.so, the shader translator (NativeAOT: published with tools/totk_xlate/publish_native.sh --android, or
