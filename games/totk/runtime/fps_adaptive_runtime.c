@@ -180,10 +180,12 @@ static void configure(void) {
 #elif !defined(TOTK_GAME_V143) && !defined(TOTK_VK_TESTS)
     reason = "requires game version 1.4.3 realtime publication";
 #endif
-    if (exact("TOTK_FRAMEGEN_ENGINE", "lsfg"))
-        reason = "adaptive LSFG disabled pending doubling qualification";
-    else if (!exact("TOTK_FRAMEGEN_ENGINE", "qcom"))
-        reason = "requires exact TOTK_FRAMEGEN_ENGINE=qcom";
+    int neural=exact("TOTK_FRAMEGEN_ENGINE","lsfg") || exact("TOTK_FRAMEGEN_ENGINE","mako");
+    if (neural && (!exact("TOTK_FG_ADAPTIVE_SLOTS","0") ||
+            fg_output_parse_target(getenv("TOTK_FG_OUTPUT_HZ"))<=0))
+        reason = "neural interpolation requires an explicit output profile and legacy multi-output slots";
+    else if (!neural && !exact("TOTK_FRAMEGEN_ENGINE", "qcom"))
+        reason = "requires exact TOTK_FRAMEGEN_ENGINE=qcom, lsfg or mako";
     else if (!exact("TOTK_FPS60", "1")) reason = "requires TOTK_FPS60=1";
     else if (!exact("TOTK_REALTIME", "1")) reason = "requires TOTK_REALTIME=1";
     else if (nonzero("TOTK_FPS_AUTO")) reason = "requires TOTK_FPS_AUTO=0";

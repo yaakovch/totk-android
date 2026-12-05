@@ -124,7 +124,7 @@ def build_native(work, ndk, logs, *, release, jobs, setup=True):
                  'setup-android']
     say(f'native: libtotk.so ({VERSION}, {"release" if release else "dev"}){" + setup library" if setup else ""} with the NDK')
     run(make, logs / f'make-native-{"release" if release else "dev"}.log')
-    libs = [out / 'libtotk.so', out / 'libdl_android.so', out / 'libtotk_lsfg.so']
+    libs = [out / 'libtotk.so', out / 'libdl_android.so', out / 'libtotk_lsfg.so', out / 'libtotk_mako.so']
     host = f"{'linux' if sys.platform.startswith('linux') else 'darwin'}-x86_64"
     cxx = Path(ndk) / f'toolchains/llvm/prebuilt/{host}/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so'
     if not cxx.is_file():
@@ -244,6 +244,7 @@ def licence_texts(work, ndk, *, setup=True):
         'Snapdragon-GSR.txt': [t / 'android/gfx/post/sgsr/LICENSE'],
         'lsfg-vk-android.txt': [t / 'android/third_party/lsfg/LICENSE.md', t / 'android/third_party/lsfg/third_party/volk/LICENSE.md',
                                 t / 'android/third_party/lsfg/third_party/pe-parse/LICENSE', t / 'android/third_party/lsfg/third_party/dxbc/LICENSE.md'],
+        'Bloodframe-MAKO-runtime.txt': [t / 'android/third_party/mako/LICENSE.md'],
         **{f'{p.stem}.txt': [p] for p in sorted((t / 'third_party/licenses').glob('*.txt'))},
         'LLVM-libc++.txt': [Path(ndk) / f'toolchains/llvm/prebuilt/{host}/NOTICE'],
         'opus.txt': [work / 'src/opus/COPYING'],

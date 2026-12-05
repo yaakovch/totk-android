@@ -11,6 +11,8 @@
 #include "vk_framegen.h"
 #include "vk_framegen_qcom.h"
 #include "vk_framegen_lsfg.h"
+#include "vk_framegen_neural.h"
+#include "framegen_neural_present.h"
 #include "vk_overlay.h"
 #include "framegen_math.h"
 #include "framegen_dependencies.h"
@@ -7060,6 +7062,7 @@ static void pres_slot_diag_reset(pres_buf *b) {
     atomic_store_explicit(&b->diag_previous_wait_ns,0,memory_order_relaxed);
 }
 static vk_present_interp g_pres_interp = {.retained = -1};
+static fg_neural_retention g_neural_retention={.held=-1}; /* recording owner, cancelled under g_win_mu */
 static pthread_mutex_t g_win_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pres_cv = PTHREAD_COND_INITIALIZER;
 static ANativeWindow *g_win; static uint32_t g_win_w, g_win_h, g_win_pw, g_win_ph;   /* buffer size set; the window's own size */
 static int g_pres_q[NPRES * 2], g_pres_qh, g_pres_qt;
@@ -9483,7 +9486,7 @@ static void *presenter(void *arg) {
                     /* One-time bridge/surface creation is not steady presenter
                      * allowance. Its wall delay remains visible in diagnostics. */
                     uint64_t now=host_now_ns();
-                    if (b->adaptive_epoch && vk_fg_qcom_active()) retire_qualified=1;
+                    if (b->adaptive_epoch && (vk_fg_qcom_active() || vk_fg_neural_active())) retire_qualified=1;
                     int qualified=retire_qualified;
                     int common_request=vk_present_adaptive_backpressure_requested(b->adaptive_epoch!=0,
                         getenv("TOTK_FG_ADAPTIVE_BACKPRESSURE")) && backpressure_policy==VK_PRESENT_BP_REQUEST;
@@ -9853,7 +9856,8 @@ typedef enum {
 static int pres_sibling_serialization_selected(void) {
     const char *target=getenv("TOTK_FG_OUTPUT_HZ"), *cap=getenv("TOTK_FG_REAL_CAP_HZ");
     const char *slots=getenv("TOTK_FG_ADAPTIVE_SLOTS");
-    return fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),getenv("TOTK_FRAMEGEN_ENGINE"),
+    const char *engine=getenv("TOTK_FRAMEGEN_ENGINE");
+    return engine && !strcmp(engine,"qcom") && fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),engine,
         slots,target) && slots && !strcmp(slots,"0") && cap && !strcmp(cap,"30") &&
         !strcmp(target,"120");
 }
@@ -10070,7 +10074,8 @@ static void present_generated(const tex_t *t, vk_tex *x, int srgb, const pres_bu
 generated_enqueue:
     vk_present_job_begin(&b->job); /* generated jobs bypass pres_enqueue */
     b->generation=real->generation; b->desired_ns=b->copy_open_ns=midpoint;
-    b->refresh_ns=real->refresh_ns; b->interval=1; b->source_fence=real->fence;
+    b->refresh_ns=real->refresh_ns; b->interval=1;
+    b->source_fence=real->source_fence ? real->source_fence : real->fence;
     if (g_pres_timeline) {
         b->timeline_role=timeline && timeline->expected_ns ? RUNTIME_PRESENT_TIMELINE_GENERATED:0;
         if (b->timeline_role) b->display_timeline=*timeline;
@@ -10115,13 +10120,14 @@ generated_enqueue:
     vk_fg_diag_dump((unsigned)i);
     if (g_pres_trace || g_pres_slot_diag || g_pres_timeline || g_fg_job_trace || fg_status_selected()) b->record_done_ns=host_now_ns();
     b->fence=vk_submit_now();
+    if (vk_fg_neural_requested()) vk_fg_neural_submitted((unsigned)i,b->fence);
 #ifdef __ANDROID__
     if (b->zero && b->fence) g_ahb[i].foreign=1;
 #endif
     atomic_store(&b->busy,1);
     /* The real image was submitted before any generated commands. Classify
        this whole ticket range before the real-frame endpoint is sealed. */
-    vk_fg_synthetic_range(real->fence+1,b->fence);
+    vk_fg_synthetic_range(b->source_fence+1,b->fence);
     g_bound_pipe=VK_NULL_HANDLE; g_dyn_dirty=1; memset(g_bound_set[0],0,sizeof g_bound_set[0]);
     pthread_mutex_lock(&g_win_mu);
     if (g_pres_trace || g_pres_slot_diag || g_pres_timeline || fg_status_selected()) b->enqueue_ns=host_now_ns();
@@ -10589,6 +10595,37 @@ enqueue:
     if (vk_fg_adaptive()) {
         runtime_fps_adaptive_frame stamp=b->adaptive_slots?slot_stamp:runtime_fps_adaptive_snapshot();
         b->adaptive_epoch=stamp.epoch;
+        int neural=vk_fg_neural_requested(),neural_pair=1;
+        if (neural && vk_fg_neural_active() && stamp.eligible && vk_fg_enabled()) {
+            /* Hold the new real. Display its predecessor first, then only
+             * phases strictly inside the predecessor/new-real bracket.
+             * This is the essential time-order difference from QCOM prediction. */
+            fg_neural_pair pair=fg_neural_retain(&g_neural_retention,i,b->frame,
+                stamp.epoch,b->generation,stamp.eligible);
+            if (pair.release<0) {
+                runtime_present_timelines first_clock={0};
+                uint64_t first_refresh=runtime_android_output_timelines(&first_clock) ? first_clock.refresh_ns : 0;
+                (void)fg_adaptive_observe(&g_adaptive_policy,
+                    (fg_adaptive_stamp){stamp.sim_ns,stamp.anchor_ns,stamp.epoch,stamp.eligible},
+                    first_refresh);
+                if (adaptive_lease) (void)vk_replay_lease_end(adaptive_lease,0);
+                return;
+            }
+            int current_index=i;
+            uint64_t pair_fence=b->fence;
+            i=pair.release; b=&g_pres[i];
+            neural_pair=pair.interpolate;
+            b->source_fence=pair_fence;
+            if (b->generation!=generation || b->adaptive_epoch!=stamp.epoch) {
+                b->discard=1; pres_enqueue(i);
+                (void)fg_neural_leave(&g_neural_retention);
+                i=current_index; b=&g_pres[i]; neural_pair=0;
+                fg_adaptive_plan_reset(&g_adaptive_plan);
+            }
+        } else if (neural) {
+            int held=fg_neural_leave(&g_neural_retention);
+            if (held>=0) { g_pres[held].discard=1; pres_enqueue(held); }
+        }
         runtime_present_timelines output_clock={0};
         fg_output_timeline_reservation output_reservation={0};
         /* mtl_present retains vk_rec_lock through this function and every
@@ -10608,13 +10645,14 @@ enqueue:
             b->refresh_ns,state,requested_output);
         unsigned max_children=runtime_fps_adaptive_max_children();
         if (planned>max_children) planned=max_children; /* Unused grants are forfeited. */
+        if (neural && (!neural_pair || !vk_fg_neural_active())) planned=0;
         g_adaptive_stats.refused[state]++;
         g_adaptive_stats.real++;
         if (!g_adaptive_stats.first_ns) g_adaptive_stats.first_ns=stamp.anchor_ns;
         g_adaptive_stats.last_ns=stamp.anchor_ns;
         if (!b->output_timeline) pres_enqueue(i);
         if (adaptive_lease && planned && (!b->output_timeline || output_admitted) &&
-                state==FG_ADAPTIVE_ACTIVE && vk_fg_qcom_active() && vk_fg_enabled()) {
+                state==FG_ADAPTIVE_ACTIVE && (neural ? vk_fg_neural_active() : vk_fg_qcom_active()) && vk_fg_enabled()) {
             uint64_t target=fg_adaptive_first_slot(b->desired_ns,b->refresh_ns,host_now_ns());
             uint64_t source_interval=g_adaptive_policy.current.anchor_ns-g_adaptive_policy.previous.anchor_ns;
             runtime_present_timeline_entry children[FG_OUTPUT_TIMELINE_CHILDREN];
@@ -10645,7 +10683,8 @@ enqueue:
                     if (!target) continue;
                 }
                 float phase;
-                if (!fg_adaptive_phase(&g_adaptive_policy,target,0,&phase)) {
+                if (!fg_adaptive_phase(&g_adaptive_policy,target,neural!=0,&phase) ||
+                        (neural && (phase<=0 || phase>=1))) {
                     g_adaptive_stats.refused[FG_ADAPTIVE_HORIZON]++; break;
                 }
                 uint64_t before=atomic_load_explicit(&g_fg_generated,memory_order_relaxed);
@@ -10770,6 +10809,8 @@ void vk_fg_slot_boundary(void) {}
 static void fg_adaptive_present_cancel(void) {
 #ifdef TOTK_ANDROID_APP
     pthread_mutex_lock(&g_win_mu);
+    int held=fg_neural_leave(&g_neural_retention);
+    if (held>=0) { g_pres[held].discard=1; pres_enqueue_locked(held); }
     g_adaptive_policy=(fg_adaptive_policy){0};
     if (pres_slots_requested()) pres_slots_end_locked();
     fg_adaptive_plan_reset(&g_adaptive_plan);

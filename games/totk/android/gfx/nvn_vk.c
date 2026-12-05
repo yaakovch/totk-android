@@ -25,6 +25,7 @@
 #include "vk_framegen.h"
 #include "vk_framegen_qcom.h"
 #include "vk_framegen_lsfg.h"
+#include "vk_framegen_neural.h"
 #include "vk_submit_trace.h"
 #include "framegen_dispatch_trace.h"
 #include "framegen_adaptive_defaults.h"
@@ -840,6 +841,8 @@ static void vk_init_once(void) {
     V.has_host_query_reset = f12.hostQueryReset;
     V.has_image_read_without_format = f2.features.shaderStorageImageReadWithoutFormat;
     V.has_image_write_without_format = f2.features.shaderStorageImageWriteWithoutFormat;
+    V.has_shader_float16 = f12.shaderFloat16;
+    V.has_image_extended_formats = f2.features.shaderStorageImageExtendedFormats;
     V.samples = V.props.limits.framebufferColorSampleCounts & V.props.limits.framebufferDepthSampleCounts;
 
     static const char *want_ext[] = {"VK_EXT_external_memory_host", "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
@@ -907,13 +910,16 @@ static void vk_init_once(void) {
 #define DL(name) name = (PFN_##name)vkGetDeviceProcAddr(V.dev, #name);
     VK_DEVICE_FUNCS(DL)
 #undef DL
+    vkGetDeviceQueue(V.dev, V.qfam, 0, &V.queue);
     vk_sections_init();
 #if defined(__ANDROID__) && defined(TOTK_ANDROID_APP)
     vk_fg_qcom_device(gipa,vkGetDeviceProcAddr,qcom_interop);
     vk_fg_lsfg_device(gipa,vkGetDeviceProcAddr,qcom_interop);
+    vk_fg_neural_device(gipa);
 #else
     vk_fg_qcom_device(gipa,vkGetDeviceProcAddr,0);
     vk_fg_lsfg_device(gipa,vkGetDeviceProcAddr,0);
+    vk_fg_neural_device(gipa);
 #endif
     if (calibrated) g_calibrated_timestamps =
         (PFN_vkGetCalibratedTimestampsEXT)vkGetDeviceProcAddr(V.dev, "vkGetCalibratedTimestampsEXT");
@@ -938,7 +944,6 @@ static void vk_init_once(void) {
       g_occl_on = requested && f12.hostQueryReset && f2.features.occlusionQueryPrecise;
       if (requested) LOGV("[occl] TOTK_VK_OCCLUSION: %s (hostQueryReset %u, occlusionQueryPrecise %u); pending sample conditions stay visible",
                          g_occl_on ? "on" : "off: required features missing", f12.hostQueryReset, f2.features.occlusionQueryPrecise); }
-    vkGetDeviceQueue(V.dev, V.qfam, 0, &V.queue);
     int gpu_time_default_hardware = 0;
 #if defined(__ANDROID__) && !defined(GAME_BOTW)
     const char *fps60 = getenv("TOTK_FPS60");

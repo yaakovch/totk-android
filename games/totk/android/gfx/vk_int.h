@@ -158,6 +158,7 @@ typedef struct {
     int has_custom_border, has_null_descriptor, has_index_u8, has_depth_clip_control, has_eds3, has_divisor, has_bc;
     int has_geometry, has_layer_output, has_logic_op, has_dual_src;
     int has_image_read_without_format, has_image_write_without_format;
+    int has_shader_float16, has_image_extended_formats; /* Enabled VkDevice features, not capability guesses. */
     int has_cache_control;   /* pipelineCreationCacheControl: a pipeline can be asked of the pipeline cache alone (vk_draw.c pipe_get) */
     int has_pipeline_library;
     int pipeline_library_fast_linking, pipeline_library_independent_interpolation;

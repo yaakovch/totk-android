@@ -1,5 +1,6 @@
 /* MIT. User DLL and translated shaders stay private/in memory. */
 #include "vk_framegen_lsfg.h"
+#include "vk_framegen_neural.h"
 #include "framegen_qcom_policy.h"
 #include <math.h>
 #include "vk_overlay.h"
@@ -23,7 +24,7 @@ int vk_fg_lsfg_requested(void) {
     on=engine && !strcmp(engine,"lsfg") && mode && !strcmp(mode,"locked");
     int expected=-1;
     if (!atomic_compare_exchange_strong(&requested,&expected,on)) return expected;
-    if (engine && !strcmp(engine,"lsfg") && !on)
+    if (engine && !strcmp(engine,"lsfg") && !on && !vk_fg_neural_requested())
         LOGV("framegen lsfg refused: %s",fg_qcom_adaptive(mode) ?
             "adaptive activation disabled pending validated doubling repair (real-only; no camera fallback)" :
             "requires TOTK_FRAMEGEN=locked (using existing generator)");

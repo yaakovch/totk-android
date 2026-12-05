@@ -252,6 +252,7 @@ void vk_overlay_text(vk_overlay_panel *p, uint64_t now_ns) {
                 }
                 break;
             case VK_OVERLAY_FG_ME2: engine = "ME2"; break;
+            case VK_OVERLAY_FG_MAKO: engine = "MAKO"; break;
             default: break;
         }
         switch (key.fg.state) {
@@ -472,7 +473,7 @@ void vk_overlay_set_scale_stage(vk_overlay_scale_stage stage, vk_overlay_scale_m
     atomic_store_explicit(&scale_sample[stage], method, memory_order_relaxed);
 }
 void vk_overlay_set_framegen(vk_overlay_fg_engine engine, vk_overlay_fg_method method, vk_overlay_fg_state state, unsigned cooldown, int fallback) {
-    if (!available || (unsigned)engine > VK_OVERLAY_FG_ME2 || (unsigned)method > VK_OVERLAY_FG_EXTRAP || (unsigned)state > VK_OVERLAY_FG_REFUSED) return;
+    if (!available || (unsigned)engine > VK_OVERLAY_FG_MAKO || (unsigned)method > VK_OVERLAY_FG_EXTRAP || (unsigned)state > VK_OVERLAY_FG_REFUSED) return;
     uint64_t sample = (uint64_t)cooldown << 16 | (uint64_t)(fallback != 0) << 8 | (unsigned)state << 5 | (unsigned)method << 4 | (unsigned)engine;
     atomic_store_explicit(&framegen_sample, sample, memory_order_relaxed);
 }

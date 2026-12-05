@@ -1431,6 +1431,8 @@ static const char *const settings_keys[] = {
     /* Experimental Thor multi-output controls; native hardware and timing admission still applies. */
     "TOTK_FRAMEGEN_ENGINE", "TOTK_FG_ADAPTIVE_SLOTS", "TOTK_FG_OUTPUT_HZ", "TOTK_FG_REAL_CAP_HZ",
     "TOTK_FG_ADAPTIVE_BACKPRESSURE", "TOTK_FG_ASYNC_RETIRE",
+    "TOTK_LSFG_PERF", "TOTK_LSFG_FLOW", "TOTK_LSFG_FP16",
+    "TOTK_MAKO_PERF", "TOTK_MAKO_FLOW", "TOTK_MAKO_FP16",
     "TOTK_DATA_DIR",
 };
 static int settings_key(const char *name) {

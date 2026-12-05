@@ -17,7 +17,8 @@ typedef struct {
 
 static inline int fg_output_timeline_selected(const char *mode, const char *engine,
         const char *slots, const char *target) {
-    return mode && !strcmp(mode,"adaptive") && engine && !strcmp(engine,"qcom") &&
+    return mode && !strcmp(mode,"adaptive") && engine &&
+        (!strcmp(engine,"qcom") || !strcmp(engine,"lsfg") || !strcmp(engine,"mako")) &&
         runtime_present_adaptive_slots_request(slots)==0 && fg_output_parse_target(target)>0;
 }
 /* Fixed 3x/4x profiles need time for every sibling's measured GPU interval.

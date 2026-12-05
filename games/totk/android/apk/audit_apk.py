@@ -15,6 +15,7 @@ NATIVE_LIBS = {
     'libtotk.so',          # the runtime (runtime/, android/gfx/)
     'libdl_android.so',    # android/apk/dl_android_stub.c
     'libtotk_lsfg.so',     # android/third_party/lsfg (MIT backend; the user's DLL is never packed)
+    'libtotk_mako.so',     # MIT Bloodframe motion/runtime adapter; model payloads are imported separately
     'libc++_shared.so',    # the NDK's C++ library (lsfg, Vulkan drivers)
     'libtotk_xlate.so',    # the shader translator (NativeAOT executable)
     'libtotk_setup.so',    # android/setup (on-device setup)

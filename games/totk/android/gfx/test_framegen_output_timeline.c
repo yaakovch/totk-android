@@ -42,7 +42,7 @@ static void profile_lead(void) {
         CHECK(fg_output_lead_refreshes(NULL,"adaptive","qcom","0",text,"30")==
             (target==90 || target==120 ? 2u:1u));
     }
-    const char *other_engines[]={NULL,"","QCOM","camera","lsfg"};
+    const char *other_engines[]={NULL,"","QCOM","camera","LSFG","MAKO"};
     for (unsigned i=0;i<sizeof other_engines/sizeof *other_engines;i++)
         CHECK(fg_output_lead_refreshes(NULL,"adaptive",other_engines[i],"0","120","30")==1);
     const char *other_slots[]={"1","","00","2","bad"};
@@ -119,7 +119,11 @@ int main(void) {
     CHECK(!fg_output_timeline_selected("adaptive","qcom","1","120"));
     CHECK(!fg_output_timeline_selected("adaptive","qcom","bad","120"));
     CHECK(!fg_output_timeline_selected("locked","qcom","0","120"));
-    CHECK(!fg_output_timeline_selected("adaptive","lsfg","0","120"));
+    CHECK(fg_output_timeline_selected("adaptive","lsfg","0","120"));
+    CHECK(fg_output_timeline_selected("adaptive","mako","0","120"));
+    CHECK(fg_output_lead_refreshes(NULL,"adaptive","lsfg","0","120","30")==2);
+    CHECK(fg_output_lead_refreshes(NULL,"adaptive","mako","0","90","30")==2);
+    CHECK(!fg_output_timeline_selected("adaptive","mako","1","120"));
     CHECK(!fg_output_timeline_selected("adaptive","qcom","0",NULL));
     CHECK(!fg_output_timeline_selected("adaptive","qcom","0","0120"));
     CHECK(fg_output_timeline_request(NULL)==1 && fg_output_timeline_request("1")==1);

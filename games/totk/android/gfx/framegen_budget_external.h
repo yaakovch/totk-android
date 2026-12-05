@@ -145,4 +145,41 @@ static inline vk_fg_completion_probe fg_budget_external_completion_probe(
         g->pending ? VK_FG_COMPLETION_EXTERNAL_PENDING : VK_FG_COMPLETION_FINALIZE_PENDING;
     return r;
 }
+
+/* Same-device neural work is already included in the renderer's synthetic
+ * tickets. Wait for the sealed CURRENT interval, without inventing an external
+ * cost or finalizing unfinished siblings as free. No policy mutation. */
+static inline vk_fg_completion_probe fg_budget_native_completion_probe(
+        const fg_budget_policy *p,uint64_t frame) {
+    vk_fg_completion_probe r={.state=VK_FG_COMPLETION_REFUSED,
+        .reason=VK_FG_COMPLETION_IDENTITY,.frame=frame};
+    if (!frame) return r;
+    const fg_budget_frame *f=&p->frames[frame%FG_BUDGET_FRAMES];
+    if (f->frame!=frame) {
+        if (p->last_frame!=UINT64_MAX && frame==p->last_frame+1 &&
+                p->boundary && !p->invalid_interval) {
+            r.state=VK_FG_COMPLETION_PENDING; r.reason=VK_FG_COMPLETION_UNSEALED;
+        }
+        return r;
+    }
+    r.ticket=f->last; r.reason=VK_FG_COMPLETION_INVALID;
+    if (frame>p->last_frame || !f->first || f->last<f->first ||
+            f->last-f->first>=FG_BUDGET_SLOTS || f->status==FG_BUDGET_UNAVAILABLE) return r;
+    if (f->status==FG_BUDGET_VALID) {
+        fg_budget_decision d=fg_budget_completed(p,frame);
+        if (d.status==FG_BUDGET_ACCEPT) {
+            r.state=VK_FG_COMPLETION_READY; r.reason=VK_FG_COMPLETION_NONE;
+        } else if (d.status==FG_BUDGET_OVERLOAD) r.reason=VK_FG_COMPLETION_OVERLOAD;
+        return r;
+    }
+    if (f->status!=FG_BUDGET_PENDING || !p->finalize || p->finalize>frame) return r;
+    for (uint64_t ticket=f->first;ticket<=p->last_sample;ticket++) {
+        const fg_budget_slot *s=&p->slots[ticket%FG_BUDGET_SLOTS];
+        if (s->ticket!=ticket || s->measured!=1 || !isfinite(s->ms) || s->ms<0) return r;
+        if (ticket==f->last) break;
+    }
+    r.state=VK_FG_COMPLETION_PENDING;
+    r.reason=f->last>p->last_sample ? VK_FG_COMPLETION_GPU_PENDING : VK_FG_COMPLETION_FINALIZE_PENDING;
+    return r;
+}
 #endif

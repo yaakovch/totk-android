@@ -99,7 +99,7 @@ ifeq ($(GPU),vk)
   BACKEND_C := $(TOTK)/android/gfx/nvn_vk.c $(TOTK)/android/gfx/vk_load.c $(TOTK)/android/gfx/vk_fmt.c $(TOTK)/android/gfx/vk_res.c $(TOTK)/android/gfx/vk_upload_pool.c \
     $(TOTK)/android/gfx/vk_shader.c $(TOTK)/android/gfx/vk_compute.c $(TOTK)/android/gfx/vk_pcache.c $(TOTK)/android/gfx/vk_seed_io.c $(TOTK)/android/gfx/vk_shader_xlate.c $(TOTK)/android/gfx/vk_draw.c $(TOTK)/android/gfx/vk_canvas.c $(TOTK)/android/gfx/vk_post.c $(TOTK)/android/gfx/vk_framegen.c $(TOTK)/android/gfx/vk_record.c $(TOTK)/android/gfx/vk_gpuprof.c $(TOTK)/android/gfx/vk_overlay.c \
     $(TOTK)/runtime/fps_hybrid_runtime.c $(TOTK)/runtime/fps_adaptive_runtime.c
-  BACKEND_C += $(TOTK)/android/gfx/vk_framegen_qcom.c $(TOTK)/android/gfx/vk_framegen_lsfg.c
+  BACKEND_C += $(TOTK)/android/gfx/vk_framegen_qcom.c $(TOTK)/android/gfx/vk_framegen_lsfg.c $(TOTK)/android/gfx/vk_framegen_neural.c
   # Runtime framegen policies need GPU_VK (non-Vulkan callers use header no-ops).
   BACKEND_DEF := -DGPU_LOG_PREFIX='"[nvn-vk] "' -DGPU_VK
 else ifeq ($(GPU),null)
@@ -209,6 +209,13 @@ $(OUT)/libtotk_lsfg.so: $(LSFG_INPUTS)
 	cmake -S $(LSFG) -B $(OUT)/lsfg-build -DCMAKE_TOOLCHAIN_FILE=$(NDK)/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$(API) -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$(OUT) \
 	  "-DCMAKE_C_FLAGS=$(strip $(PREFIX_MAP))" "-DCMAKE_CXX_FLAGS=$(strip $(PREFIX_MAP))"
 	cmake --build $(OUT)/lsfg-build -j4 --target totk_lsfg
+MAKO := $(TOTK)/android/third_party/mako
+MAKO_INPUTS := $(shell find $(MAKO) -type f)
+all: $(OUT)/libtotk_mako.so
+$(OUT)/libtotk_mako.so: $(MAKO_INPUTS) $(LSFG)/third_party/volk/volk.c $(LSFG)/third_party/volk/volk.h
+	PATH="$(NDK)/shader-tools/linux-x86_64:$$PATH" cmake -S $(MAKO) -B $(OUT)/mako-build -DCMAKE_TOOLCHAIN_FILE=$(NDK)/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$(API) -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$(OUT) \
+	  "-DCMAKE_C_FLAGS=$(strip $(PREFIX_MAP))" "-DCMAKE_CXX_FLAGS=$(strip $(PREFIX_MAP))"
+	cmake --build $(OUT)/mako-build -j4 --target totk_mako
 endif
 
 # The Vulkan capability probe (android/vkprobe): needs no game files.
@@ -229,7 +236,7 @@ VKTEST_SRC := $(TOTK)/android/gfx/nvn_vk.c $(TOTK)/android/gfx/vk_load.c $(TOTK)
   $(TOTK)/third_party/d2r_gfx/gfx/nvn/nvn_dirty.c $(TOTK)/third_party/d2r_gfx/gfx/nvn/totk_lifelog.c \
   $(TOTK)/third_party/d2r_gfx/gfx/tex/nvn_deswizzle.c $(TOTK)/android/gfx/host_test_support.c $(TOTK)/runtime/frame_timeline.c $(TOTK)/runtime/frame_fence.c \
   $(TOTK)/runtime/fps_hybrid_runtime.c $(TOTK)/runtime/fps_adaptive_runtime.c
-VKTEST_SRC += $(TOTK)/android/gfx/vk_framegen_qcom.c $(TOTK)/android/gfx/vk_framegen_lsfg.c
+VKTEST_SRC += $(TOTK)/android/gfx/vk_framegen_qcom.c $(TOTK)/android/gfx/vk_framegen_lsfg.c $(TOTK)/android/gfx/vk_framegen_neural.c
 VKTEST_SRC += $(TOTK)/android/gfx/vk_sections.h $(TOTK)/android/gfx/vk_sections.inc
 VKTEST_SRC += $(TOTK)/third_party/d2r_gfx/gfx/nvn/nvn_map_warn.h
 VKTEST_FLAGS := -O1 -g $(WARN) -Wno-unused-parameter -D_GNU_SOURCE -DGPU_VK -DTOTK_VK_TESTS -I$(TOTK)/runtime -I$(TOTK)/third_party/d2r_gfx/gfx/nvn \

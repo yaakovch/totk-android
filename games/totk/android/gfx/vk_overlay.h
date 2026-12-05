@@ -19,7 +19,7 @@ typedef enum {
 } vk_overlay_scale_method;
 typedef enum { VK_OVERLAY_STAGE_GAME, VK_OVERLAY_STAGE_HOST } vk_overlay_scale_stage;
 typedef enum {
-    VK_OVERLAY_FG_OFF, VK_OVERLAY_FG_CAMERA, VK_OVERLAY_FG_QCOM, VK_OVERLAY_FG_LSFG, VK_OVERLAY_FG_ME2
+    VK_OVERLAY_FG_OFF, VK_OVERLAY_FG_CAMERA, VK_OVERLAY_FG_QCOM, VK_OVERLAY_FG_LSFG, VK_OVERLAY_FG_ME2, VK_OVERLAY_FG_MAKO
 } vk_overlay_fg_engine;
 typedef enum { VK_OVERLAY_FG_INTERP, VK_OVERLAY_FG_EXTRAP } vk_overlay_fg_method;
 typedef enum {

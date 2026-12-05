@@ -12,6 +12,7 @@
 #include "vk_present_slots.h"
 #include "vk_framegen_qcom.h"
 #include "vk_framegen_lsfg.h"
+#include "vk_framegen_neural.h"
 #include "vk_submit_trace.h"
 #include "framegen_budget_external.h"
 #include "vk_overlay.h"
@@ -506,7 +507,8 @@ static int fg_output_fixed4_budget(void) {
             !runtime_android_output_timeline_active()) return 0;
     const char *target=getenv("TOTK_FG_OUTPUT_HZ"), *cap=getenv("TOTK_FG_REAL_CAP_HZ");
     const char *slots=getenv("TOTK_FG_ADAPTIVE_SLOTS");
-    if (!fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),getenv("TOTK_FRAMEGEN_ENGINE"),
+    const char *engine=getenv("TOTK_FRAMEGEN_ENGINE");
+    if (!engine || strcmp(engine,"qcom") || !fg_output_timeline_selected(getenv("TOTK_FRAMEGEN"),engine,
             slots,target) || !slots || strcmp(slots,"0") || !cap || strcmp(cap,"30") ||
             strcmp(target,"120")) return 0;
     static _Atomic int reported;
@@ -1059,7 +1061,9 @@ static int fg_init(void) {
     if (!fg_make_pipeline(VK_FORMAT_R8G8B8A8_UNORM, &F.pipeline,0)) return 0;
     F.ready = 1;
     LOGV("framegen: %s, GPU budget %s %.3f ms; dilated unknown limit %.3f%%",
-        vk_fg_adaptive() ? "adaptive QCOM extrapolation (no added interpolation interval; real-only on refusal)" :
+        vk_fg_adaptive() ? (vk_fg_neural_requested() ?
+            "neural interpolation (one real interval delayed; real-only on refusal)" :
+            "adaptive QCOM extrapolation (no added interpolation interval; real-only on refusal)") :
         vk_fg_locked() ? "camera locked interpolation (one real tick plus buffered physical refreshes)" :
         vk_fg_interpolating() ? "camera interpolation (one real frame latency)" : "camera extrapolation",
         F.budget_override ? "fixed-override incremental" : vk_fg_interpolating() ? "adaptive total" : "legacy incremental",
@@ -1439,6 +1443,7 @@ static void fg_drs_tick(void) {
     int active=F.drs_on && vk_fg_locked() && vk_fg_enabled() && scene;
     if (vk_fg_qcom_requested()) active=active && vk_fg_qcom_active();
     if (vk_fg_lsfg_requested()) active=active && vk_fg_lsfg_active();
+    if (vk_fg_neural_requested()) active=active && vk_fg_neural_active();
     pthread_mutex_lock(&fg_stats_mu);
     fg_budget_decision d=fg_budget_admit(&F.budget,F.budget_frame+1);
     double incremental=NAN;
@@ -2541,7 +2546,8 @@ int vk_fg_capture(VkCommandBuffer cb, vk_tex *scene, unsigned sl, unsigned sa,
     int native_scene=vk_fg_interpolating() && vk_scene_post_enabled();
     /* Scene AA feeds external engines from the successful native pre-UI seed.
        Legacy scale-only external captures retain their existing low-res path. */
-    int copy_scene=!native_scene || (vk_fg_lsfg_active() && !vk_scene_aa_enabled());
+    int copy_scene=!native_scene || ((vk_fg_lsfg_active() ||
+        (vk_fg_neural_active() && !vk_fg_neural_final_scene())) && !vk_scene_aa_enabled());
     /* Lean (never with scene post) still allocates both images: descriptors
        bind them. A generating host TEST bridge samples s->scene in place of
        the AFME output, so there the scene copy stands in for the kept AFME
@@ -2582,7 +2588,7 @@ int vk_fg_capture(VkCommandBuffer cb, vk_tex *scene, unsigned sl, unsigned sa,
     }
     s->predicted = 0;
     s->depth_range_changed=0;
-    if (vk_fg_qcom_requested() || vk_fg_lsfg_requested() || fg_generation_test_bridge)
+    if (vk_fg_qcom_requested() || vk_fg_lsfg_requested() || vk_fg_neural_requested() || fg_generation_test_bridge)
         FQ.copy[index]=FQ.generated[index]=0;
     if (F.previous_valid && F.previous_w == dw && F.previous_h == dh &&
         F.previous_scene_w == w && F.previous_scene_h == h) {
@@ -2624,6 +2630,8 @@ int vk_fg_capture(VkCommandBuffer cb, vk_tex *scene, unsigned sl, unsigned sa,
     }
     if (vk_fg_lsfg_active() && !vk_scene_aa_enabled())
         FQ.copy[index]=vk_fg_lsfg_capture(cb,(unsigned)index,s->scene.image,s->scene.raw,s->scene.format,w,h);
+    if (vk_fg_neural_active() && !vk_fg_neural_final_scene() && !vk_scene_aa_enabled())
+        FQ.copy[index]=vk_fg_neural_capture((unsigned)index,s->scene.image,s->scene.raw,s->scene.format,w,h);
     if (!lean) {
         fg_profile_source_begin(cb,(unsigned)index,FG_PROFILE_DEPTH_COPY);
         fg_copy(cb, depth, dl, da, &s->depth);
@@ -2667,6 +2675,9 @@ int vk_fg_capture_native_scene(VkCommandBuffer cb, const vk_post_output *native)
     s->native_scene_ready=1;
     fg_profile_source_mark((unsigned)F.current,FG_PROFILE_NATIVE_SCENE_COPY);
     if (vk_scene_aa_enabled()) {
+        if (vk_fg_neural_active() && !vk_fg_neural_final_scene())
+            FQ.copy[F.current]=vk_fg_neural_capture((unsigned)F.current,s->scene_scaled.image,
+                s->scene_scaled.raw,s->scene_scaled.format,native->w,native->h);
         if (vk_fg_qcom_active()) {
             if (!fg_supports(native->format,VK_FORMAT_FEATURE_BLIT_SRC_BIT))
                 vk_fg_qcom_refuse("filtered pre-UI scene format cannot blit to AHB");
@@ -2735,6 +2746,9 @@ int vk_fg_capture_real(VkCommandBuffer cb, vk_tex *real, unsigned level, unsigne
     fg_copy_image(cb,image,level,layer,&s->real);
     vkCmdWriteTimestamp2(cb,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,F.queries,query+1);
     s->real_ready=1;
+    if (vk_fg_neural_active() && vk_fg_neural_final_scene())
+        FQ.copy[F.current]=vk_fg_neural_capture((unsigned)F.current,s->real.image,s->real.raw,
+            vk_fg_raw_format(s->real.format),s->real.w,s->real.h);
     fg_profile_source_mark((unsigned)F.current,FG_PROFILE_REAL_COPY);
     return 1;
 }
@@ -3509,25 +3523,35 @@ int vk_fg_generate(VkCommandBuffer cb, unsigned slot, uint32_t fw, uint32_t fh,
         if (F.diag) F.admission[5]++;
         return 0;
     }
+    VkImageView output_scene=VK_NULL_HANDLE;
     if (vk_fg_adaptive()) {
-        if (!vk_fg_qcom_active() || F.history<0 || !s->terminal_ready ||
+        int neural=vk_fg_neural_requested();
+        int final_scene=neural && vk_fg_neural_final_scene();
+        if (!(neural ? vk_fg_neural_active() : vk_fg_qcom_active()) || F.history<0 ||
+            (!final_scene && !s->terminal_ready) ||
             !s->predicted || s->ui_ready!=3 || !FQ.copy[F.current] || !FQ.copy[F.history] ||
-            !vk_fg_qcom_can_generate() || !fg_budget_reserve_work() ||
-            !fg_image_make(&s->final,s->terminal_w,s->terminal_h,s->terminal_format,VK_IMAGE_ASPECT_COLOR_BIT,1))
+            (!neural && !vk_fg_qcom_can_generate()) || !fg_budget_reserve_work() ||
+            (!final_scene && !fg_image_make(&s->final,s->terminal_w,s->terminal_h,s->terminal_format,VK_IMAGE_ASPECT_COLOR_BIT,1)))
             return 0;
-        if (!FQ.pipeline && !fg_make_pipeline(s->scene.format,&FQ.pipeline,2)) return 0;
+        if (!final_scene && !FQ.pipeline && !fg_make_pipeline(s->scene.format,&FQ.pipeline,2)) return 0;
         VkImage image; VkImageView view;
-        if (!vk_fg_qcom_extrapolate((unsigned)F.history,(unsigned)F.current,slot,
-                F.budget_frame+1,fg_adaptive_target_phase,&image,&view)) return 0;
+        int generated=neural ? vk_fg_neural_interpolate((unsigned)F.history,(unsigned)F.current,slot,
+                fg_adaptive_target_phase,&image,&view) :
+            vk_fg_qcom_extrapolate((unsigned)F.history,(unsigned)F.current,slot,
+                F.budget_frame+1,fg_adaptive_target_phase,&image,&view);
+        if (!generated) return 0;
         cb=vk_cb();
-        fg_render(cb,s,&s->canvas,FQ.pipeline,view,VK_IMAGE_LAYOUT_GENERAL,5);
-        vk_fg_qcom_release(cb,slot);
-        FQ.generated[F.current]=1; s->pair_source=F.history;
+        if (!final_scene) fg_render(cb,s,&s->canvas,FQ.pipeline,view,VK_IMAGE_LAYOUT_GENERAL,neural ? 6 : 5);
+        if (!neural) vk_fg_qcom_release(cb,slot);
+        FQ.generated[F.current]=neural ? (final_scene ? 4 : 3) : 1; s->pair_source=F.history;
         /* Canvas and exact terminal image were validated/allocated before the
          * external job. No allocation/refusal remains after handing it off. */
-        (void)vk_fg_replay_begin(cb,s->terminal_w,s->terminal_h,s->terminal_format,1);
-        vk_fg_replay_draw(cb,&s->terminal,s->terminal_sets);
-        vk_fg_replay_end(cb,1);
+        if (final_scene) output_scene=view;
+        else {
+            (void)vk_fg_replay_begin(cb,s->terminal_w,s->terminal_h,s->terminal_format,1);
+            vk_fg_replay_draw(cb,&s->terminal,s->terminal_sets);
+            vk_fg_replay_end(cb,1);
+        }
     }
     unsigned query = (FG_SOURCES+slot)*2;
     vkCmdResetQueryPool(cb,F.queries,query,2);
@@ -3535,7 +3559,7 @@ int vk_fg_generate(VkCommandBuffer cb, unsigned slot, uint32_t fw, uint32_t fh,
     o->profile_mask=0;
     o->profile_copy_started=0;
     if (F.profile_queries) fg_profile_begin(cb,fg_profile_output_query(slot,FG_PROFILE_OUTPUT_RENDER));
-    fg_render(cb,s,&o->image,F.pipeline,s->final.raw,VK_IMAGE_LAYOUT_GENERAL,masked ? 4 : 2);
+    fg_render(cb,s,&o->image,F.pipeline,output_scene ? output_scene : s->final.raw,VK_IMAGE_LAYOUT_GENERAL,masked ? 4 : 2);
     if (F.profile_queries) {
         vkCmdWriteTimestamp2(cb,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,F.profile_queries,
             fg_profile_output_query(slot,FG_PROFILE_OUTPUT_RENDER)+1);
@@ -3755,7 +3779,8 @@ vk_fg_completion_probe vk_fg_completion_preflight(unsigned slot) {
             .reason=VK_FG_COMPLETION_OUTPUT_STATE};
     pthread_mutex_lock(&fg_stats_mu);
     uint64_t frame=F.output_budget_frame[slot];
-    r=FQ.budget_enabled ? fg_budget_external_completion_probe(&F.budget,&FQ.budget,
+    r=vk_fg_neural_requested() ? fg_budget_native_completion_probe(&F.budget,frame) :
+        FQ.budget_enabled ? fg_budget_external_completion_probe(&F.budget,&FQ.budget,
         &FQ.adaptive_cost[frame%FG_BUDGET_FRAMES],frame) :
         (vk_fg_completion_probe){.state=VK_FG_COMPLETION_REFUSED,
             .reason=VK_FG_COMPLETION_INVALID,.frame=frame};
@@ -3785,7 +3810,7 @@ int vk_fg_complete(unsigned slot) {
     if (ended) fg_profile_output_publish(slot);
     s->timed=0;
     int qcom=state==VK_FG_GENERATION_SUBMITTED ||
-        ((vk_fg_qcom_requested() || vk_fg_lsfg_requested()) && FQ.generated[o->source]);
+        ((vk_fg_qcom_requested() || vk_fg_lsfg_requested() || vk_fg_neural_requested()) && FQ.generated[o->source]);
     int status=qcom ? 1 : fg_pair_accept(s), authority_ok=status > 0, over_limit=status == 0;
     if (!qcom) fg_pair_stats(s);
     /* QCOM/scheduler children never consult the authority VALUE; only an
@@ -3798,7 +3823,10 @@ int vk_fg_complete(unsigned slot) {
     if (over_limit) {
         pthread_mutex_lock(&fg_stats_mu); F.authority_skips++; pthread_mutex_unlock(&fg_stats_mu);
     }
-    int accepted=measured && authority_ok;
+    /* Retire model ownership even when the ordinary timestamp/budget rejects
+     * this output. Validate model timing before any accepted-output counters. */
+    int model_ok=!vk_fg_neural_requested() || vk_fg_neural_complete(slot);
+    int accepted=measured && authority_ok && model_ok;
     if (measured) {
         double ms=capture_ms+generate_ms;
         fg_budget(ms);
@@ -3834,7 +3862,7 @@ int vk_fg_complete(unsigned slot) {
                 }
                 if (!budget_ok) F.budget_post_skips[d.status == FG_BUDGET_OVERLOAD]++;
             }
-            accepted=authority_ok && budget_ok;
+            accepted=authority_ok && budget_ok && model_ok;
             if (!budget_ok) F.budget_skips++;
             if (accepted) {
                 F.generated_count++;
@@ -4014,7 +4042,8 @@ void vk_fg_frame_end(uint64_t fence) {
     pthread_mutex_unlock(&fg_stats_mu);
     if (vk_fg_qcom_requested()) vk_fg_qcom_tick(F.ready && F.current>=0 && !F.invalid);
     if (vk_fg_lsfg_requested()) vk_fg_lsfg_tick(F.ready && F.current>=0 && !F.invalid);
-    if (!vk_fg_qcom_requested() && !vk_fg_lsfg_requested())
+    if (vk_fg_neural_requested()) vk_fg_neural_tick(F.ready && F.current>=0 && !F.invalid);
+    if (!vk_fg_qcom_requested() && !vk_fg_lsfg_requested() && !vk_fg_neural_requested())
         vk_overlay_set_framegen(VK_OVERLAY_FG_CAMERA,
             vk_fg_interpolating() ? VK_OVERLAY_FG_INTERP : VK_OVERLAY_FG_EXTRAP,
             atomic_load_explicit(&fg_suspended,memory_order_relaxed) ? VK_OVERLAY_FG_REFUSED :
@@ -4159,6 +4188,7 @@ void vk_fg_stats(void) {
     if (F.real==299) vk_fg_qcom_stats();
     int lsfg=vk_fg_lsfg_active();
     if (F.real==299) vk_fg_lsfg_stats();
+    if (F.real==299) vk_fg_neural_stats();
     pthread_mutex_lock(&fg_stats_mu);
     if (++F.real == 300) {
         fg_profile_stats();
